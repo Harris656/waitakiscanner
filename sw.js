@@ -1,0 +1,50 @@
+// Service worker: keeps a copy of the app on the device so it opens with no network.
+// Files are served from the saved copy straight away and refreshed in the background,
+// so a new version (copied to the web host) is picked up the next time the app opens.
+// Change CACHE when files are added or removed, so old copies are cleaned up.
+const CACHE = "pallet-scanner-lite-v1";
+const FILES = [
+  "./",
+  "index.html",
+  "style.css",
+  "app.js",
+  "gs1.js",
+  "defaults.js",
+  "manifest.webmanifest",
+  "icons/icon-192.png",
+  "icons/icon-512.png",
+  "icons/icon-maskable-512.png",
+];
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(FILES)).then(() => self.skipWaiting()));
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener("fetch", (event) => {
+  const request = event.request;
+  if (request.method !== "GET" || new URL(request.url).origin !== self.location.origin) return;
+  event.respondWith(
+    caches.open(CACHE).then(async (cache) => {
+      const saved = await cache.match(request, { ignoreSearch: true });
+      const fresh = fetch(request)
+        .then((response) => {
+          if (response.ok) cache.put(request, response.clone());
+          return response;
+        })
+        .catch(() => saved);
+      if (saved) {
+        event.waitUntil(fresh.catch(() => {}));
+        return saved;
+      }
+      return fresh;
+    }),
+  );
+});

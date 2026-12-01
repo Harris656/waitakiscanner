@@ -1,0 +1,1116 @@
+// Pallet Scanner Lite: batch scanning on Android, as an installable web app.
+// Scan GS1-128 cartons (scanner acting as a keyboard, or the camera), total the weight,
+// compare it with the target for the chosen product and dryer, then email a summary.
+// Everything is saved on the device (localStorage), so it works with no network.
+"use strict";
+
+const APP_VERSION = "1.0.0";
+const KEYS = {
+  settings: "psl.settings",
+  batch: "psl.batch",      // the batch being scanned
+  history: "psl.history",  // finished batches, newest first
+  counts: "psl.counts",    // {product: finished batches}, for sorting the product list
+};
+const HISTORY_LIMIT = 200;
+const MAX_MANUAL_WEIGHT = 10000;
+
+const $ = (id) => document.getElementById(id);
+
+// ------------------------------------------------------------------ small helpers
+const clone = (value) => JSON.parse(JSON.stringify(value));
+const nowIso = () => new Date().toISOString();
+const makeId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+// Shifts the decimal point in text ("12.345e2" is exactly 1234.5), so 12.345 rounds to
+// 12.35 as people expect; 12.345 * 100 would be 1234.4999… and round down.
+const round2 = (n) => Number(Math.round(Number(`${n}e2`)) + "e-2");
+const sameName = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+const fmtKg = (n) => n.toLocaleString("en-NZ", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmtNum = (n) => n.toLocaleString("en-NZ", { maximumFractionDigits: 6 });
+const fmtTime = (iso) => new Date(iso).toLocaleTimeString("en-NZ", { hour: "2-digit", minute: "2-digit" });
+const fmtDateTime = (iso) => new Date(iso).toLocaleString("en-NZ", {
+  day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit",
+});
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** Build an element: el("p", {class: "hint"}, "text", childNode). */
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === false || value === null || value === undefined) continue;
+    if (key === "class") node.className = value;
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (value === true) node.setAttribute(key, "");
+    else node.setAttribute(key, value);
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(typeof child === "number" ? String(child) : child);
+  }
+  return node;
+}
+
+function field(label, input, hint) {
+  return el("label", { class: "field" }, el("span", {}, label), input,
+    hint ? el("small", { class: "hint" }, hint) : null);
+}
+
+// ------------------------------------------------------------------ saving on the device
+function load(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function save(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    showMessage("Couldn't save on this device. The device may be full: free up some " +
+      "space, then try again.");
+    return false;
+  }
+}
+
+function loadSettings() {
+  const base = { ...clone(DEFAULT_SETTINGS), deviceName: "", theme: "dark", lastProduct: "", lastDryer: "" };
+  return { ...base, ...(load(KEYS.settings, null) || {}) };
+}
+
+const newBatch = () => ({ id: makeId(), startedAt: nowIso(), scans: [], removed: [] });
+
+const state = {
+  settings: loadSettings(),
+  batch: load(KEYS.batch, null) || newBatch(),
+  history: load(KEYS.history, []),
+  counts: load(KEYS.counts, {}),
+  removeMode: false,
+  freshId: null, // the carton just scanned, highlighted for a moment
+};
+
+const saveSettings = () => save(KEYS.settings, state.settings);
+const saveBatch = () => save(KEYS.batch, state.batch);
+
+// ------------------------------------------------------------------ products, dryers, target
+const findProduct = (name) => state.settings.products.find((p) => p.name === name);
+const findDryer = (name) => state.settings.dryers.find((d) => d.name === name);
+
+/** Product names, most finished batches first; ties in alphabetical order. */
+function sortedProducts() {
+  return state.settings.products.map((p) => p.name).sort((a, b) =>
+    (state.counts[b] || 0) - (state.counts[a] || 0) || a.localeCompare(b, "en-NZ", { sensitivity: "base" }));
+}
+
+/** Products that can be made in this dryer (all of them if it isn't limited). */
+function productsForDryer(dryerName) {
+  const products = sortedProducts();
+  const limitedTo = findDryer(dryerName)?.products || [];
+  if (limitedTo.length) {
+    const allowed = products.filter((name) => limitedTo.includes(name));
+    if (allowed.length) return allowed;
+  }
+  return products;
+}
+
+function currentSelection() {
+  const product = findProduct(state.settings.lastProduct);
+  const dryer = findDryer(state.settings.lastDryer);
+  const target = product && dryer ? calculateTargetWeight(product.weight, dryer.multiplier) : null;
+  return { product, dryer, target };
+}
+
+const batchTotal = (scans) => round2(scans.reduce((sum, s) => sum + s.weight, 0));
+
+/** Under / ok / over, with a plain-English explanation. Same rules as the desktop program. */
+function batchStatus(total, target, allowance) {
+  if (!target || target <= 0) {
+    return { key: "invalid", text: "No target", detail: "Choose a dryer and product to get a target weight." };
+  }
+  if (total < target) {
+    return { key: "under", text: "Underweight", detail: `${fmtKg(target - total)} kg to go to reach ${fmtNum(target)} kg` };
+  }
+  const over = total - target;
+  if (over > allowance) {
+    return { key: "over", text: "Overweight",
+      detail: `${fmtKg(over)} kg over the ${fmtNum(target)} kg target. Allowance is ${fmtNum(allowance)} kg.` };
+  }
+  let detail = `${fmtNum(target)} kg target reached`;
+  if (over >= 0.005) detail += `, ${fmtKg(over)} kg over (allowance ${fmtNum(allowance)} kg)`;
+  return { key: "ok", text: "Target reached", detail };
+}
+
+// ------------------------------------------------------------------ messages and sounds
+let messageTimer = null;
+let audioContext = null;
+
+function showMessage(text, error = true) {
+  const box = $("message");
+  box.textContent = text;
+  box.className = "message " + (error ? "error" : "ok");
+  if (error) feedback(false);
+  clearTimeout(messageTimer);
+  messageTimer = setTimeout(clearMessage, error ? 9000 : 6000);
+}
+
+function clearMessage() {
+  clearTimeout(messageTimer);
+  $("message").textContent = "";
+}
+
+/** A beep and a buzz. Errors are low and long so they're noticed on a noisy floor. */
+function feedback(ok) {
+  try {
+    audioContext ||= new AudioContext();
+    const osc = audioContext.createOscillator();
+    const gain = audioContext.createGain();
+    osc.type = ok ? "sine" : "square";
+    osc.frequency.value = ok ? 1500 : 280;
+    gain.gain.value = ok ? 0.2 : 0.12;
+    osc.connect(gain).connect(audioContext.destination);
+    const t = audioContext.currentTime;
+    osc.start(t);
+    osc.stop(t + (ok ? 0.08 : 0.4));
+  } catch { /* no sound available: the vibration and message still show */ }
+  navigator.vibrate?.(ok ? 40 : [150, 80, 150]);
+}
+
+// ------------------------------------------------------------------ dialogs
+/**
+ * Show the dialog and resolve with the value of the button pressed (null if closed with
+ * Back). Buttons with `check: true` run `validate` first; if it returns a message the
+ * dialog stays open and shows it. The `primary` button is also pressed by Enter.
+ * focus: put the cursor in the first box. Only where typing is the point, because on
+ * Android it brings up the on-screen keyboard, which can cover the dialog.
+ */
+function openDialog({ title, body = [], buttons, validate, focus = false }) {
+  return new Promise((resolve) => {
+    const dialog = $("dialog");
+    const error = el("p", { class: "warning-text", hidden: true });
+    $("dialog-title").textContent = title;
+    $("dialog-body").replaceChildren(...body, error);
+    const row = $("dialog-buttons");
+    row.replaceChildren();
+
+    const finish = (value) => {
+      dialog.close();
+      resolve(value);
+      setTimeout(focusScan, 50);
+    };
+    const press = (button) => {
+      if (button.check && validate) {
+        const problem = validate();
+        if (problem) {
+          error.textContent = problem;
+          error.hidden = false;
+          feedback(false);
+          return;
+        }
+      }
+      finish(button.value);
+    };
+    let defaultButton = null;
+    for (const button of buttons) {
+      const node = el("button", {
+        type: button.primary ? "submit" : "button",
+        class: "button " + (button.class || ""),
+      }, button.label);
+      node.addEventListener("click", (e) => { e.preventDefault(); press(button); });
+      if (button.primary) defaultButton = button;
+      row.append(node);
+    }
+    $("dialog-form").onsubmit = (e) => {
+      e.preventDefault();
+      if (defaultButton) press(defaultButton);
+    };
+    dialog.oncancel = (e) => { e.preventDefault(); finish(null); };
+    dialog.showModal();
+    const firstInput = $("dialog-body").querySelector("input, textarea, select");
+    if (focus && firstInput) firstInput.focus();
+    else document.activeElement?.blur?.();
+  });
+}
+
+async function confirmAction(title, text, okLabel, danger = false) {
+  const body = (Array.isArray(text) ? text : [text]).map((t) => (typeof t === "string" ? el("p", {}, t) : t));
+  const answer = await openDialog({
+    title, body,
+    buttons: [
+      { label: "Cancel", value: false },
+      { label: okLabel, value: true, primary: true, class: danger ? "danger" : "primary" },
+    ],
+  });
+  return answer === true;
+}
+
+const dialogOpen = () => $("dialog").open;
+
+// ------------------------------------------------------------------ screens and Back
+const SCREEN_TITLES = { scan: "Pallet Scanner Lite", settings: "Settings", history: "Finished batches" };
+
+function showScreen(name) {
+  for (const screen of ["scan", "settings", "history"]) {
+    $(`${screen}-screen`).hidden = screen !== name;
+  }
+  $("screen-title").textContent = SCREEN_TITLES[name];
+  $("back-button").hidden = name === "scan";
+  $("history-button").hidden = name !== "scan";
+  $("settings-button").hidden = name !== "scan";
+  if (name === "settings") renderSettings();
+  if (name === "history") renderHistory();
+  if (name === "scan") {
+    setRemoveMode(false, false);
+    refreshDropdowns(false);
+    renderBatch();
+    focusScan();
+  } else {
+    setRemoveMode(false, false);
+  }
+  window.scrollTo(0, 0);
+}
+
+// Settings, History and the camera are added to the browser history, so Android's Back
+// gesture returns to scanning instead of closing the app.
+function openView(view) {
+  history.pushState({ view }, "");
+  applyView(view);
+}
+
+function applyView(view) {
+  if (view !== "camera" && cameraOpen()) stopCamera();
+  if (view === "camera") return; // the camera opens itself (it needs permission first)
+  const screen = view === "settings" || view === "history" ? view : "scan";
+  if (!$(`${screen}-screen`).hidden) {
+    focusScan(); // e.g. back from the camera: keep remove mode and the message as they were
+    return;
+  }
+  showScreen(screen);
+}
+
+window.addEventListener("popstate", (e) => applyView(e.state?.view || "scan"));
+
+function goBack() {
+  if (history.state?.view) history.back();
+  else applyView("scan");
+}
+
+// ------------------------------------------------------------------ scanning screen
+function focusScan() {
+  if (!$("scan-screen").hidden && !dialogOpen() && !cameraOpen()) {
+    $("barcode-input").focus({ preventScroll: true });
+  }
+}
+
+function updateReady() {
+  const ready = $("ready-output");
+  const focused = document.activeElement === $("barcode-input");
+  ready.classList.toggle("not-ready", !focused);
+  ready.classList.toggle("removing", focused && state.removeMode);
+  ready.textContent = !focused ? "● Not ready: tap the scan box"
+    : state.removeMode ? "● Ready to remove" : "● Ready";
+}
+
+function fillSelect(select, names, selected, emptyText) {
+  select.replaceChildren(...(names.length ? names : [null]).map((name) =>
+    name === null ? el("option", { value: "", disabled: true, selected: true }, emptyText)
+      : el("option", { value: name, selected: name === selected }, name)));
+}
+
+/** Fill the dryer and product boxes, limiting products to what the dryer is used for. */
+function refreshDropdowns(announce) {
+  const s = state.settings;
+  const dryers = s.dryers.map((d) => d.name);
+  if (!dryers.includes(s.lastDryer)) s.lastDryer = dryers[0] || "";
+  fillSelect($("dryer-select"), dryers, s.lastDryer, "No dryers: add one in Settings");
+
+  const allowed = productsForDryer(s.lastDryer);
+  const previous = s.lastProduct;
+  if (!allowed.includes(previous)) {
+    s.lastProduct = allowed[0] || "";
+    if (announce && previous && s.lastProduct) {
+      showMessage(allowed.length === 1
+        ? `${s.lastDryer} is only used for ${s.lastProduct}, so the product was changed.`
+        : `${previous} isn't made in ${s.lastDryer}, so the product was changed to ${s.lastProduct}.`, false);
+    }
+  }
+  fillSelect($("product-select"), allowed, s.lastProduct, "No products: add one in Settings");
+  saveSettings();
+  renderReadout();
+}
+
+function renderReadout() {
+  const { target } = currentSelection();
+  const allowance = Number(state.settings.overweightTolerance) || 0;
+  const total = batchTotal(state.batch.scans);
+  const status = batchStatus(total, target, allowance);
+
+  $("target-output").textContent = target ? `${fmtNum(target)} kg` : "–";
+  $("readout").dataset.status = status.key;
+  $("total-output").textContent = fmtKg(total);
+  $("status-output").textContent = status.text;
+  $("detail-output").textContent = status.detail;
+  $("count-output").textContent = plural(state.batch.scans.length, "carton");
+
+  // Bar: the fill is the total; the outlined zone runs from the target to target + allowance
+  const gauge = $("gauge");
+  gauge.classList.toggle("has-target", Boolean(target));
+  const scale = Math.max((target || 0) + allowance * 2, total * 1.02, 1);
+  const pct = (v) => `${Math.min(v / scale, 1) * 100}%`;
+  $("gauge-fill").style.width = pct(total);
+  if (target) {
+    $("gauge-zone").style.left = pct(target);
+    $("gauge-zone").style.width = `calc(${pct(target + allowance)} - ${pct(target)})`;
+    $("gauge-mark").style.left = pct(target);
+    $("gauge-mark").classList.toggle("near-end", target / scale > 0.85);
+    $("gauge-label").textContent = `${fmtNum(target)} kg`;
+  }
+}
+
+function renderBatch() {
+  const list = $("scan-list");
+  const scans = state.batch.scans;
+  const rows = [];
+  for (let i = scans.length - 1; i >= 0; i--) { // newest at the top
+    const scan = scans[i];
+    rows.push(el("li", {
+      class: scan.id === state.freshId ? "fresh" : null,
+      onclick: () => askRemoveScan(scan.id),
+    },
+    el("span", { class: "num" }, `${i + 1}.`),
+    el("span", { class: "weight" }, `${fmtKg(scan.weight)} kg`),
+    el("span", { class: "time" }, fmtTime(scan.at)),
+    el("span", { class: "code" }, scan.barcode ? GS1.display(scan.barcode) : "Entered by hand")));
+  }
+  list.replaceChildren(...rows);
+  $("empty-list").hidden = scans.length > 0;
+  renderReadout();
+}
+
+const displayKey = (barcode) => GS1.display(barcode).trim();
+
+/**
+ * Deal with one scanned barcode. Returns {kind, text} so the camera screen can show it.
+ * quiet: from the camera, where a label's other barcodes (no weight in them) are
+ * skipped without an error beep.
+ */
+function handleBarcode(raw, { quiet = false } = {}) {
+  const barcode = raw.trim();
+  if (!barcode) return null;
+  if (state.removeMode) return removeByBarcode(barcode);
+
+  if (/^PAL\d{23}$/.test(displayKey(barcode))) {
+    return fail("That's a pallet label. The Lite app can't add whole pallets: scan the cartons instead.");
+  }
+  const weight = GS1.extractWeight(barcode);
+  if (weight === null) {
+    if (quiet) return { kind: "hint", text: "That barcode has no weight in it. Try the other barcode on the label." };
+    return fail("Couldn't read a weight from that barcode. Scan it again or add the weight by hand.");
+  }
+  const key = displayKey(barcode);
+  if (state.batch.scans.some((s) => s.barcode && displayKey(s.barcode) === key)) {
+    return fail("Duplicate: this carton is already on the list.");
+  }
+  addScan(weight, barcode);
+  const text = `Added a ${fmtKg(weight)} kg carton.`;
+  showMessage(text, false);
+  return { kind: "ok", text };
+}
+
+function fail(text) {
+  showMessage(text, true);
+  return { kind: "error", text };
+}
+
+function addScan(weight, barcode) {
+  const scan = { id: makeId(), barcode, weight, at: nowIso() };
+  state.batch.scans.push(scan);
+  saveBatch();
+  state.freshId = scan.id;
+  renderBatch();
+  setTimeout(() => {
+    if (state.freshId === scan.id) { state.freshId = null; renderBatch(); }
+  }, 2500);
+}
+
+/** Take a scan off the list. It's kept in the batch's `removed` list as a record. */
+function removeScan(id) {
+  const index = state.batch.scans.findIndex((s) => s.id === id);
+  if (index === -1) return null;
+  const [scan] = state.batch.scans.splice(index, 1);
+  state.batch.removed.push({ ...scan, removedAt: nowIso() });
+  saveBatch();
+  renderBatch();
+  return scan;
+}
+
+function removedNote(scan) {
+  const left = state.batch.scans.length;
+  const note = `Removed a ${fmtKg(scan.weight)} kg carton. `;
+  return left ? note + `${plural(left, "carton")} left.` : note + "The list is now empty.";
+}
+
+function removeByBarcode(barcode) {
+  const key = displayKey(barcode);
+  const scan = state.batch.scans.find((s) => s.barcode && displayKey(s.barcode) === key);
+  if (!scan) {
+    return fail("That isn't on the list, so nothing was removed. To add cartons, press Done removing first.");
+  }
+  removeScan(scan.id);
+  const text = removedNote(scan);
+  if (!state.batch.scans.length) setRemoveMode(false, false);
+  showMessage(text, false);
+  return { kind: "ok", text };
+}
+
+async function askRemoveScan(id) {
+  const scan = state.batch.scans.find((s) => s.id === id);
+  if (!scan) return;
+  const how = scan.barcode ? `scanned at ${fmtTime(scan.at)}` : `entered by hand at ${fmtTime(scan.at)}`;
+  if (await confirmAction("Remove this carton?", `${fmtKg(scan.weight)} kg, ${how}.`, "Remove", true)) {
+    removeScan(id);
+    showMessage(removedNote(scan), false);
+    if (!state.batch.scans.length) setRemoveMode(false, false);
+  }
+}
+
+/** Remove mode: each scan takes that carton off the list. Made obvious (red) so nobody
+ *  keeps scanning new cartons in it by mistake. */
+function setRemoveMode(on, announce = true) {
+  if (on && !state.batch.scans.length) {
+    showMessage("There are no cartons on the list to remove.");
+    return;
+  }
+  state.removeMode = on;
+  $("scan-panel-root").classList.toggle("removing", on);
+  $("scan-heading").textContent = on ? "Scan to remove" : "Scan barcode";
+  $("remove-mode-button").textContent = on ? "Done removing" : "Remove by scanning";
+  $("barcode-input").placeholder = on ? "Scan a carton to take it off the list"
+    : "Scan with the scanner, or use the camera";
+  if (announce) {
+    if (on) showMessage("Scan each carton to take off the list. Press Done removing to go back to adding cartons.", false);
+    else clearMessage();
+  }
+  updateReady();
+  focusScan();
+}
+
+async function addWeightByHand() {
+  const input = el("input", { type: "number", inputmode: "decimal", min: "0.01", max: MAX_MANUAL_WEIGHT, step: "any" });
+  const answer = await openDialog({
+    title: "Add weight by hand",
+    focus: true,
+    body: [field("Carton weight (kg)", input)],
+    buttons: [{ label: "Cancel", value: null }, { label: "Add", value: "add", primary: true, class: "primary", check: true }],
+    validate: () => {
+      const weight = Number(input.value);
+      if (!input.value || !Number.isFinite(weight) || weight < 0.01 || weight > MAX_MANUAL_WEIGHT) {
+        return `Type a weight between 0.01 and ${fmtNum(MAX_MANUAL_WEIGHT)} kg.`;
+      }
+      return null;
+    },
+  });
+  if (answer === "add") {
+    const weight = round2(Number(input.value));
+    addScan(weight, null);
+    showMessage(`Added a ${fmtKg(weight)} kg carton (entered by hand).`, false);
+  }
+}
+
+async function typeBarcode() {
+  const input = el("input", { type: "text", autocomplete: "off", autocapitalize: "off", spellcheck: "false" });
+  const answer = await openDialog({
+    title: "Type a barcode",
+    focus: true,
+    body: [field("Barcode (the numbers under the bars)", input,
+      "Type all the digits. Brackets and spaces are fine, e.g. (01)09412345678901(3102)001234")],
+    buttons: [{ label: "Cancel", value: null }, { label: "Add", value: "add", primary: true, class: "primary", check: true }],
+    validate: () => (input.value.trim() ? null : "Type the barcode first."),
+  });
+  if (answer === "add") handleBarcode(input.value.replace(/[()\s]/g, ""));
+}
+
+async function clearBatch() {
+  const scans = state.batch.scans;
+  if (!scans.length) {
+    showMessage("There's nothing to clear: the list is already empty.");
+    return;
+  }
+  const ok = await confirmAction("Clear this batch?", [
+    `This takes all ${plural(scans.length, "carton")} (${fmtKg(batchTotal(scans))} kg) off the list.`,
+    "Use this to start over after a mistake. It won't count as a finished batch.",
+  ], "Clear batch", true);
+  if (!ok) return;
+  const at = nowIso();
+  state.batch.removed.push(...scans.map((s) => ({ ...s, removedAt: at })));
+  state.batch.scans = [];
+  saveBatch();
+  setRemoveMode(false, false);
+  renderBatch();
+  showMessage("The batch was cleared. Start scanning again when ready.", false);
+}
+
+// ------------------------------------------------------------------ finishing and email
+function recipients() {
+  return (state.settings.emailTo || []).filter(Boolean);
+}
+
+function summaryList(record) {
+  const status = batchStatus(record.total, record.target, record.allowance);
+  const rows = [
+    ["Product", record.product || "–"],
+    ["Dryer", record.dryer || "–"],
+    ["Target", record.target ? `${fmtNum(record.target)} kg` : "–"],
+    ["Total", `${fmtKg(record.total)} kg`],
+    ["Cartons", String(record.scans.length)],
+    ["Result", status.text],
+  ];
+  return el("dl", { class: "summary" }, rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]));
+}
+
+function buildRecord() {
+  const { product, dryer, target } = currentSelection();
+  const allowance = Number(state.settings.overweightTolerance) || 0;
+  return {
+    ...clone(state.batch),
+    finishedAt: nowIso(),
+    product: product?.name || "",
+    productWeight: product?.weight ?? null,
+    dryer: dryer?.name || "",
+    multiplier: dryer?.multiplier ?? null,
+    target,
+    allowance,
+    total: batchTotal(state.batch.scans),
+    deviceName: state.settings.deviceName || "",
+  };
+}
+
+function emailSubject(record) {
+  const status = batchStatus(record.total, record.target, record.allowance);
+  return `Batch: ${record.product || "No product"} in ${record.dryer || "no dryer"}, ` +
+    `${fmtKg(record.total)} kg` + (record.target ? ` of ${fmtNum(record.target)} kg` : "") +
+    ` (${status.text})`;
+}
+
+function emailBody(record) {
+  const status = batchStatus(record.total, record.target, record.allowance);
+  const lines = [
+    "Batch summary from Pallet Scanner Lite",
+    "",
+    `Product:  ${record.product || "–"}`,
+    `Dryer:    ${record.dryer || "–"}` + (record.multiplier != null ? ` (multiplier ${fmtNum(record.multiplier)})` : ""),
+    `Target:   ${record.target ? `${fmtNum(record.target)} kg` : "–"} (allowance ${fmtNum(record.allowance)} kg)`,
+    `Total:    ${fmtKg(record.total)} kg`,
+    `Result:   ${status.text}. ${status.detail}`,
+    `Cartons:  ${record.scans.length}`,
+    `Started:  ${fmtDateTime(record.startedAt)}`,
+    `Finished: ${fmtDateTime(record.finishedAt)}`,
+  ];
+  if (record.deviceName) lines.push(`Device:   ${record.deviceName}`);
+  lines.push("", "Cartons scanned:");
+  record.scans.forEach((s, i) => {
+    lines.push(`${String(i + 1).padStart(3)}. ${fmtKg(s.weight).padStart(8)} kg  ${fmtTime(s.at)}  ` +
+      (s.barcode ? GS1.display(s.barcode) : "entered by hand"));
+  });
+  if (record.removed?.length) {
+    lines.push("", "Removed during the batch (not counted):");
+    for (const s of record.removed) {
+      lines.push(`     ${fmtKg(s.weight).padStart(8)} kg  scanned ${fmtTime(s.at)}, removed ${fmtTime(s.removedAt)}  ` +
+        (s.barcode ? GS1.display(s.barcode) : "entered by hand"));
+    }
+  }
+  return lines.join("\r\n");
+}
+
+function mailtoUrl(record, to) {
+  const addresses = to.map((a) => encodeURIComponent(a).replace(/%40/g, "@")).join(",");
+  return `mailto:${addresses}?subject=${encodeURIComponent(emailSubject(record))}` +
+    `&body=${encodeURIComponent(emailBody(record))}`;
+}
+
+/** Open the email app with the summary filled in. The operator presses Send.
+ *  (A web app can't send email by itself without a mail server.) */
+function sendEmail(record) {
+  const to = recipients();
+  if (!to.length) return false;
+  window.location.href = mailtoUrl(record, to);
+  return true;
+}
+
+async function finishBatch() {
+  if (!state.batch.scans.length) {
+    showMessage("Scan some cartons before finishing the batch.");
+    return;
+  }
+  const record = buildRecord();
+  const status = batchStatus(record.total, record.target, record.allowance);
+  const to = recipients();
+  const body = [summaryList(record)];
+  if (status.key === "under") body.push(el("p", { class: "warning-text" }, `This batch is under the target: ${status.detail}.`));
+  if (status.key === "over") body.push(el("p", { class: "warning-text" }, `This batch is over the allowance: ${status.detail}`));
+  if (status.key === "invalid") body.push(el("p", { class: "warning-text" }, "There's no target weight for this batch."));
+  body.push(el("p", {}, to.length
+    ? `Your email app will open with the summary for ${to.join(", ")}. Press Send in the email app.`
+    : "No email address is set up in Settings, so no email will be sent. The batch will be kept in History."));
+
+  const ok = await confirmAction("Finish this batch?", body, to.length ? "Finish & email" : "Finish batch");
+  if (!ok) return;
+
+  // Save first, so the batch is safe even if the email app is closed without sending
+  state.history.unshift(record);
+  state.history.length = Math.min(state.history.length, HISTORY_LIMIT);
+  save(KEYS.history, state.history);
+  if (record.product) {
+    state.counts[record.product] = (state.counts[record.product] || 0) + 1;
+    save(KEYS.counts, state.counts);
+  }
+  state.batch = newBatch();
+  saveBatch();
+  setRemoveMode(false, false);
+  refreshDropdowns(false); // the product order may have changed
+  renderBatch();
+  if (sendEmail(record)) {
+    showMessage("Batch finished. If the email didn't send, open History to send it again.", false);
+  } else {
+    showMessage("Batch finished and kept in History. Add an email address in Settings to send summaries.", false);
+  }
+}
+
+// ------------------------------------------------------------------ history
+function renderHistory() {
+  const items = state.history.map((record) => {
+    const status = batchStatus(record.total, record.target, record.allowance);
+    return el("li", { onclick: () => showRecord(record) },
+      el("div", {},
+        el("div", { class: "main" }, `${record.product || "No product"} · ${record.dryer || "no dryer"}`),
+        el("div", { class: "sub" }, `${fmtDateTime(record.finishedAt)} · ${plural(record.scans.length, "carton")}`)),
+      el("div", { class: "side" },
+        el("div", {}, `${fmtKg(record.total)} kg`),
+        el("span", { class: `chip ${status.key}` }, status.text)));
+  });
+  $("history-list").replaceChildren(...items);
+  $("empty-history").hidden = items.length > 0;
+}
+
+async function showRecord(record) {
+  const to = recipients();
+  const answer = await openDialog({
+    title: fmtDateTime(record.finishedAt),
+    body: [summaryList(record),
+      el("p", { class: "hint" }, to.length ? `Emails go to ${to.join(", ")}.` : "No email address is set up in Settings.")],
+    buttons: [
+      { label: "Close", value: null },
+      { label: "Email again", value: "email", primary: true, class: "primary" },
+    ],
+  });
+  if (answer === "email" && !sendEmail(record)) {
+    await confirmAction("No email address", "Add an email address in Settings > General first.", "OK");
+  }
+}
+
+// ------------------------------------------------------------------ settings
+function renderSettings() {
+  const s = state.settings;
+  const byName = (a, b) => a.name.localeCompare(b.name, "en-NZ", { sensitivity: "base", numeric: true });
+
+  $("product-list").replaceChildren(...[...s.products].sort(byName).map((p) =>
+    el("li", { onclick: () => editProduct(p.name) },
+      el("span", { class: "main" }, p.name),
+      el("span", { class: "side" }, `${fmtNum(p.weight)} kg`))));
+
+  $("dryer-list").replaceChildren(...[...s.dryers].sort(byName).map((d) =>
+    el("li", { onclick: () => editDryer(d.name) },
+      el("div", {},
+        el("div", { class: "main" }, d.name),
+        el("div", { class: "sub" }, d.products.length ? `Only for ${d.products.join(", ")}` : "Any product")),
+      el("span", { class: "side" }, `× ${fmtNum(d.multiplier)}`))));
+
+  $("tolerance-input").value = s.overweightTolerance;
+  $("email-input").value = (s.emailTo || []).join("\n");
+  $("device-input").value = s.deviceName || "";
+  $("theme-select").value = s.theme;
+  $("version-output").textContent = `Version ${APP_VERSION}. Settings and batches are saved on this device only.`;
+}
+
+function selectTab(name) {
+  for (const tab of document.querySelectorAll(".tab")) {
+    const on = tab.dataset.tab === name;
+    tab.setAttribute("aria-selected", String(on));
+    $(`tab-${tab.dataset.tab}`).hidden = !on;
+  }
+}
+
+function settingsChanged() {
+  saveSettings();
+  renderSettings();
+}
+
+async function editProduct(name) {
+  const s = state.settings;
+  const product = name === null ? null : findProduct(name);
+  const nameInput = el("input", { type: "text", value: product?.name || "", autocapitalize: "words" });
+  const weightInput = el("input", { type: "number", inputmode: "decimal", min: "0", step: "any", value: product?.weight ?? "" });
+  const buttons = [{ label: "Cancel", value: null }];
+  if (product) buttons.unshift({ label: "Delete", value: "delete", class: "danger-outline" });
+  buttons.push({ label: "Save", value: "save", primary: true, class: "primary", check: true });
+
+  const answer = await openDialog({
+    title: product ? `Change ${product.name}` : "Add product",
+    body: [
+      field("Product name", nameInput),
+      field("Product weight (kg)", weightInput, "The target for a dryer with multiplier 1."),
+    ],
+    buttons,
+    validate: () => {
+      const newName = nameInput.value.trim();
+      const weight = Number(weightInput.value);
+      if (!newName) return "Type a product name.";
+      if (s.products.some((p) => p !== product && sameName(p.name, newName))) return `There's already a product called ${newName}.`;
+      if (!weightInput.value || !Number.isFinite(weight) || weight <= 0) return "Type a weight in kg, more than 0.";
+      return null;
+    },
+  });
+
+  if (answer === "save") {
+    const newName = nameInput.value.trim();
+    const weight = Number(weightInput.value);
+    if (product) {
+      if (newName !== product.name) renameProduct(product.name, newName);
+      product.name = newName;
+      product.weight = weight;
+    } else {
+      s.products.push({ name: newName, weight });
+    }
+    settingsChanged();
+  } else if (answer === "delete") {
+    const onlyFor = s.dryers.filter((d) => d.products.length === 1 && d.products[0] === product.name);
+    const text = [`${product.name} will no longer be in the product list.`];
+    if (onlyFor.length) {
+      text.push(`${onlyFor.map((d) => d.name).join(", ")} ${onlyFor.length === 1 ? "is" : "are"} only used for ` +
+        `${product.name}, so ${onlyFor.length === 1 ? "it" : "they"} will then be usable for any product.`);
+    }
+    if (await confirmAction(`Delete ${product.name}?`, text, "Delete", true)) {
+      s.products = s.products.filter((p) => p !== product);
+      for (const dryer of s.dryers) dryer.products = dryer.products.filter((n) => n !== product.name);
+      settingsChanged();
+    }
+  }
+}
+
+/** Renaming keeps the dryer limits, the selection and the batch counts with the product. */
+function renameProduct(oldName, newName) {
+  const s = state.settings;
+  for (const dryer of s.dryers) dryer.products = dryer.products.map((n) => (n === oldName ? newName : n));
+  if (s.lastProduct === oldName) s.lastProduct = newName;
+  if (state.counts[oldName]) {
+    state.counts[newName] = (state.counts[newName] || 0) + state.counts[oldName];
+    delete state.counts[oldName];
+    save(KEYS.counts, state.counts);
+  }
+}
+
+async function editDryer(name) {
+  const s = state.settings;
+  const dryer = name === null ? null : findDryer(name);
+  const nameInput = el("input", { type: "text", value: dryer?.name || "", autocapitalize: "characters" });
+  const multInput = el("input", { type: "number", inputmode: "decimal", min: "0", step: "any", value: dryer?.multiplier ?? 1 });
+  // Products already ticked first, so they can be seen without scrolling
+  const ticked = (p) => Boolean(dryer?.products.includes(p));
+  const ticks = sortedProducts().sort((a, b) => ticked(b) - ticked(a) ||
+    a.localeCompare(b, "en-NZ", { sensitivity: "base" })).map((p) => {
+    const box = el("input", { type: "checkbox", value: p, checked: ticked(p) });
+    return { box, row: el("label", {}, box, p) };
+  });
+  const buttons = [{ label: "Cancel", value: null }];
+  if (dryer) buttons.unshift({ label: "Delete", value: "delete", class: "danger-outline" });
+  buttons.push({ label: "Save", value: "save", primary: true, class: "primary", check: true });
+
+  const answer = await openDialog({
+    title: dryer ? `Change ${dryer.name}` : "Add dryer",
+    body: [
+      field("Dryer name", nameInput),
+      field("Multiplier", multInput, "Target = product weight × this, e.g. 0.5 for a half-size dryer."),
+      el("div", { class: "field" },
+        el("span", {}, "Products made in this dryer"),
+        el("small", { class: "hint" }, "Leave all unticked if it's used for any product."),
+        el("div", { class: "check-list" }, ticks.map((t) => t.row))),
+    ],
+    buttons,
+    validate: () => {
+      const newName = nameInput.value.trim();
+      const mult = Number(multInput.value);
+      if (!newName) return "Type a dryer name.";
+      if (s.dryers.some((d) => d !== dryer && sameName(d.name, newName))) return `There's already a dryer called ${newName}.`;
+      if (!multInput.value || !Number.isFinite(mult) || mult <= 0) return "Type a multiplier more than 0, e.g. 1 or 0.5.";
+      return null;
+    },
+  });
+
+  if (answer === "save") {
+    const values = {
+      name: nameInput.value.trim(),
+      multiplier: Number(multInput.value),
+      products: ticks.filter((t) => t.box.checked).map((t) => t.box.value),
+    };
+    if (dryer) {
+      if (s.lastDryer === dryer.name) s.lastDryer = values.name;
+      Object.assign(dryer, values);
+    } else {
+      s.dryers.push(values);
+    }
+    settingsChanged();
+  } else if (answer === "delete") {
+    if (await confirmAction(`Delete ${dryer.name}?`, `${dryer.name} will no longer be in the dryer list.`, "Delete", true)) {
+      s.dryers = s.dryers.filter((d) => d !== dryer);
+      settingsChanged();
+    }
+  }
+}
+
+function setupGeneralSettings() {
+  const s = state.settings;
+  const tolerance = $("tolerance-input");
+  tolerance.addEventListener("input", () => {
+    const value = Number(tolerance.value);
+    const ok = tolerance.value !== "" && Number.isFinite(value) && value >= 0;
+    tolerance.setCustomValidity(ok ? "" : "Type a number of kg, 0 or more.");
+    tolerance.reportValidity();
+    if (ok) { s.overweightTolerance = value; saveSettings(); }
+  });
+
+  const email = $("email-input");
+  const emailHint = email.parentElement.querySelector(".hint");
+  email.addEventListener("input", () => {
+    const entries = email.value.split(/[\s,;]+/).filter(Boolean);
+    const good = entries.filter((e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e));
+    const bad = entries.filter((e) => !good.includes(e));
+    s.emailTo = good;
+    saveSettings();
+    emailHint.textContent = bad.length ? `Not an email address, so not saved: ${bad.join(", ")}` : "One email address per line.";
+    emailHint.classList.toggle("warning-text", bad.length > 0);
+  });
+
+  $("device-input").addEventListener("input", (e) => { s.deviceName = e.target.value.trim(); saveSettings(); });
+  $("theme-select").addEventListener("change", (e) => { s.theme = e.target.value; saveSettings(); applyTheme(); });
+  $("general-form").addEventListener("submit", (e) => e.preventDefault());
+
+  $("reset-button").addEventListener("click", async () => {
+    const ok = await confirmAction("Reset settings?", [
+      "This puts the products, dryers, overweight allowance and email addresses back to how they were when the app was installed.",
+      "Changes you've made to them will be lost. Batches and History are not affected.",
+    ], "Reset settings", true);
+    if (!ok) return;
+    const fresh = clone(DEFAULT_SETTINGS);
+    Object.assign(s, { products: fresh.products, dryers: fresh.dryers,
+      overweightTolerance: fresh.overweightTolerance, emailTo: fresh.emailTo });
+    settingsChanged();
+  });
+}
+
+function applyTheme() {
+  const theme = state.settings.theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = theme;
+  document.querySelector('meta[name="theme-color"]').content = theme === "light" ? "#FFFFFF" : "#2F3236";
+}
+
+// ------------------------------------------------------------------ camera
+// Uses the browser's built-in barcode reader (BarcodeDetector, in Chrome on Android).
+const camera = { stream: null, detector: null, timer: null, lastValue: "", lastSeen: 0, resultTimer: null };
+const cameraOpen = () => !$("camera").hidden;
+
+async function openCamera() {
+  let supported = false;
+  try {
+    supported = "BarcodeDetector" in window &&
+      (await BarcodeDetector.getSupportedFormats()).includes("code_128");
+  } catch { supported = false; }
+  if (!supported) {
+    await confirmAction("Camera scanning isn't available",
+      "This device's web browser can't read barcodes with the camera. Use the barcode scanner, or update Chrome and try again.", "OK");
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    await confirmAction("Camera scanning isn't available",
+      "The camera can only be used when the app is opened from its https:// web address.", "OK");
+    return;
+  }
+  try {
+    camera.stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      // High resolution: carton barcodes are long and have thin bars
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+    });
+  } catch (err) {
+    const blocked = err && (err.name === "NotAllowedError" || err.name === "SecurityError");
+    await confirmAction("Couldn't start the camera", blocked
+      ? "The app isn't allowed to use the camera. Allow camera access for this app (Android Settings > Apps, or the padlock in Chrome's address bar), then try again."
+      : "The camera couldn't be started. Close any other app using it, then try again.", "OK");
+    camera.stream = null;
+    return;
+  }
+  camera.detector = new BarcodeDetector({ formats: ["code_128"] });
+  camera.lastValue = "";
+  const video = $("camera-video");
+  video.srcObject = camera.stream;
+  $("camera").hidden = false;
+  showCameraResult(state.removeMode ? "Scan cartons to take them off the list." : "Point the camera at a carton barcode.", "");
+  history.pushState({ view: "camera" }, "");
+  try { await video.play(); } catch { /* starts once the video is ready */ }
+
+  const track = camera.stream.getVideoTracks()[0];
+  const torch = Boolean(track?.getCapabilities?.().torch);
+  $("torch-button").hidden = !torch;
+  $("torch-button").textContent = "Light on";
+  scanFrame();
+}
+
+async function scanFrame() {
+  if (!camera.stream) return;
+  const video = $("camera-video");
+  if (video.readyState >= 2) {
+    try {
+      const codes = await camera.detector.detect(video);
+      const now = Date.now();
+      for (const code of codes) {
+        const value = code.rawValue || "";
+        if (!value) continue;
+        // Ignore a barcode while it stays in view, so one carton isn't counted twice
+        // (or beeped at as a duplicate) while the camera is still pointing at it.
+        if (value === camera.lastValue && now - camera.lastSeen < 2500) {
+          camera.lastSeen = now;
+          continue;
+        }
+        camera.lastValue = value;
+        camera.lastSeen = now;
+        const result = handleBarcode(value, { quiet: true });
+        if (result) {
+          if (result.kind === "ok") feedback(true);
+          showCameraResult(result.text, result.kind);
+        }
+        break; // one barcode per frame keeps the messages readable
+      }
+    } catch { /* a frame that can't be read: try the next one */ }
+  }
+  if (camera.stream) camera.timer = setTimeout(scanFrame, 120);
+}
+
+function showCameraResult(text, kind) {
+  const box = $("camera-result");
+  box.textContent = text;
+  box.className = "camera-result " + (kind === "ok" ? "ok" : kind === "error" ? "error" : "");
+  const overlay = $("camera");
+  overlay.classList.toggle("flash-ok", kind === "ok");
+  overlay.classList.toggle("flash-error", kind === "error");
+  clearTimeout(camera.resultTimer);
+  if (kind) {
+    camera.resultTimer = setTimeout(() => overlay.classList.remove("flash-ok", "flash-error"), 900);
+  }
+}
+
+function stopCamera() {
+  clearTimeout(camera.timer);
+  camera.stream?.getTracks().forEach((t) => t.stop());
+  camera.stream = null;
+  $("camera-video").srcObject = null;
+  $("camera").hidden = true;
+  focusScan();
+}
+
+async function toggleTorch() {
+  const track = camera.stream?.getVideoTracks()[0];
+  if (!track) return;
+  const on = $("torch-button").textContent === "Light on";
+  try {
+    await track.applyConstraints({ advanced: [{ torch: on }] });
+    $("torch-button").textContent = on ? "Light off" : "Light on";
+  } catch { $("torch-button").hidden = true; }
+}
+
+// ------------------------------------------------------------------ start up
+function setup() {
+  applyTheme();
+
+  const input = $("barcode-input");
+  input.addEventListener("keydown", (e) => {
+    // Scanners act as keyboards and press Enter after each barcode
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const value = input.value;
+      input.value = "";
+      handleBarcode(value);
+    }
+  });
+  input.addEventListener("focus", updateReady);
+  input.addEventListener("blur", updateReady);
+
+  // If the scan box has lost focus (after tapping elsewhere), send scanner keystrokes to it
+  // anyway, so a scan is never lost.
+  document.addEventListener("keydown", (e) => {
+    if ($("scan-screen").hidden || dialogOpen() || cameraOpen()) return;
+    const target = e.target;
+    if (target === input || target.matches?.("input, textarea, select")) return;
+    if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      input.focus({ preventScroll: true });
+      input.value += e.key;
+    } else if (e.key === "Enter" && input.value) {
+      e.preventDefault();
+      const value = input.value;
+      input.value = "";
+      handleBarcode(value);
+    }
+  });
+
+  $("dryer-select").addEventListener("change", (e) => {
+    state.settings.lastDryer = e.target.value;
+    refreshDropdowns(true);
+    focusScan();
+  });
+  $("product-select").addEventListener("change", (e) => {
+    state.settings.lastProduct = e.target.value;
+    saveSettings();
+    renderReadout();
+    focusScan();
+  });
+
+  $("camera-button").addEventListener("click", openCamera);
+  $("camera-done").addEventListener("click", () => goBack());
+  $("torch-button").addEventListener("click", toggleTorch);
+  $("manual-button").addEventListener("click", addWeightByHand);
+  $("type-button").addEventListener("click", typeBarcode);
+  $("remove-mode-button").addEventListener("click", () => setRemoveMode(!state.removeMode));
+  $("clear-button").addEventListener("click", clearBatch);
+  $("finish-button").addEventListener("click", finishBatch);
+  $("settings-button").addEventListener("click", () => openView("settings"));
+  $("history-button").addEventListener("click", () => openView("history"));
+  $("back-button").addEventListener("click", goBack);
+  for (const tab of document.querySelectorAll(".tab")) {
+    tab.addEventListener("click", () => selectTab(tab.dataset.tab));
+  }
+  $("add-product-button").addEventListener("click", () => editProduct(null));
+  $("add-dryer-button").addEventListener("click", () => editDryer(null));
+  setupGeneralSettings();
+
+  // Coming back to the app (e.g. after sending the email): ready to scan again
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") focusScan();
+    else if (cameraOpen()) goBack(); // don't leave the camera running in the background
+  });
+
+  window.addEventListener("error", (e) => {
+    showMessage(`Something went wrong: ${e.message}. If it keeps happening, close the app and open it again.`);
+  });
+
+  history.replaceState(null, "");
+  showScreen("scan");
+
+  // Ask Android not to clear the saved batches when space is low
+  navigator.storage?.persist?.().catch(() => {});
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("sw.js").catch(() => { /* still works online */ });
+  }
+}
+
+setup();

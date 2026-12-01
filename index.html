@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en-NZ" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Pallet Scanner Lite</title>
+  <meta name="theme-color" content="#25272A">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1 id="screen-title">Pallet Scanner Lite</h1>
+    <div class="topbar-buttons">
+      <button type="button" class="icon-button" id="back-button" hidden aria-label="Back to scanning">&larr; Back</button>
+      <button type="button" class="icon-button" id="history-button">History</button>
+      <button type="button" class="icon-button" id="settings-button">Settings</button>
+    </div>
+  </header>
+
+  <!-- ============================================================ Scanning -->
+  <main id="scan-screen" class="screen">
+    <section class="panel setup">
+      <label class="field">
+        <span>Dryer</span>
+        <select id="dryer-select"></select>
+      </label>
+      <label class="field">
+        <span>Product</span>
+        <select id="product-select"></select>
+      </label>
+      <div class="field target-field">
+        <span>Target weight</span>
+        <output id="target-output">–</output>
+      </div>
+    </section>
+
+    <section class="readout" id="readout" data-status="invalid" aria-live="polite">
+      <div class="readout-top">
+        <div class="readout-total"><span id="total-output">0.00</span><span class="unit">kg</span></div>
+        <div class="readout-status" id="status-output">No target</div>
+      </div>
+      <div class="readout-detail" id="detail-output"></div>
+      <div class="gauge" id="gauge" aria-hidden="true">
+        <div class="gauge-fill" id="gauge-fill"></div>
+        <div class="gauge-zone" id="gauge-zone"></div>
+        <div class="gauge-mark" id="gauge-mark"><span id="gauge-label"></span></div>
+      </div>
+      <div class="readout-count" id="count-output">0 cartons</div>
+    </section>
+
+    <section class="panel scan-panel" id="scan-panel-root">
+      <div class="scan-heading">
+        <h2 id="scan-heading">Scan barcode</h2>
+        <span class="ready" id="ready-output">● Ready</span>
+      </div>
+      <div class="scan-row">
+        <!-- inputmode="none": a hardware scanner can still type here, but tapping the box
+             doesn't cover half the screen with the on-screen keyboard -->
+        <input id="barcode-input" class="barcode-input" type="text" inputmode="none"
+               autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+               enterkeyhint="done" placeholder="Scan with the scanner, or use the camera"
+               aria-label="Barcode">
+        <button type="button" class="button primary" id="camera-button">Camera</button>
+      </div>
+      <div class="message" id="message" role="status"></div>
+      <div class="button-row">
+        <button type="button" class="button" id="manual-button">Add weight by hand</button>
+        <button type="button" class="button" id="type-button">Type a barcode</button>
+        <button type="button" class="button danger-outline" id="remove-mode-button">Remove by scanning</button>
+      </div>
+    </section>
+
+    <!-- Above the list, so it can be reached without scrolling past every carton -->
+    <section class="finish-row">
+      <button type="button" class="button danger-outline" id="clear-button">Clear batch</button>
+      <button type="button" class="button primary big" id="finish-button">Finish batch &amp; email</button>
+    </section>
+
+    <section class="panel list-panel">
+      <div class="list-heading">
+        <h2>Cartons in this batch</h2>
+        <span class="hint">Tap a carton to remove it</span>
+      </div>
+      <ol class="scan-list" id="scan-list" reversed></ol>
+      <p class="empty" id="empty-list">No cartons scanned yet.</p>
+    </section>
+
+  </main>
+
+  <!-- ============================================================ Settings -->
+  <main id="settings-screen" class="screen" hidden>
+    <nav class="tabs" role="tablist">
+      <button type="button" role="tab" class="tab" data-tab="products" aria-selected="true">Products</button>
+      <button type="button" role="tab" class="tab" data-tab="dryers" aria-selected="false">Dryers</button>
+      <button type="button" role="tab" class="tab" data-tab="general" aria-selected="false">General</button>
+    </nav>
+
+    <section class="tab-page panel" id="tab-products">
+      <p class="hint">Target weight = product weight × dryer multiplier, rounded down to a whole kg.
+        Tap a product to change it.</p>
+      <ul class="settings-list" id="product-list"></ul>
+      <button type="button" class="button primary" id="add-product-button">Add product</button>
+    </section>
+
+    <section class="tab-page panel" id="tab-dryers" hidden>
+      <p class="hint">Tap a dryer to change its multiplier or the products it's used for.</p>
+      <ul class="settings-list" id="dryer-list"></ul>
+      <button type="button" class="button primary" id="add-dryer-button">Add dryer</button>
+    </section>
+
+    <section class="tab-page panel" id="tab-general" hidden>
+      <form id="general-form" class="stack">
+        <label class="field">
+          <span>Overweight allowance (kg)</span>
+          <input id="tolerance-input" type="number" inputmode="decimal" min="0" step="any" required>
+          <small class="hint">How far over the target a batch can be and still count as "Target reached".</small>
+        </label>
+        <label class="field">
+          <span>Email batch summaries to</span>
+          <textarea id="email-input" rows="3" placeholder="name@example.com"></textarea>
+          <small class="hint">One email address per line.</small>
+        </label>
+        <label class="field">
+          <span>Device name</span>
+          <input id="device-input" type="text" placeholder="e.g. Dryer room tablet">
+          <small class="hint">Shown in the emails, so you know which device sent them.</small>
+        </label>
+        <label class="field">
+          <span>Colours</span>
+          <select id="theme-select">
+            <option value="dark">Dark</option>
+            <option value="light">Light (for bright areas)</option>
+          </select>
+        </label>
+        <p class="hint">Changes here are saved as you type.</p>
+      </form>
+      <hr>
+      <button type="button" class="button danger-outline" id="reset-button">Reset settings to starting values</button>
+      <p class="hint" id="version-output"></p>
+    </section>
+  </main>
+
+  <!-- ============================================================ History -->
+  <main id="history-screen" class="screen" hidden>
+    <section class="panel">
+      <p class="hint">Finished batches on this device, newest first. Tap one to see it or email it again.</p>
+      <ul class="settings-list" id="history-list"></ul>
+      <p class="empty" id="empty-history">No finished batches yet.</p>
+    </section>
+  </main>
+
+  <!-- ============================================================ Camera -->
+  <div class="camera" id="camera" hidden>
+    <video id="camera-video" playsinline muted></video>
+    <div class="camera-guide" aria-hidden="true"></div>
+    <div class="camera-top">
+      <span id="camera-hint">Fill the box with the barcode, side to side</span>
+    </div>
+    <div class="camera-bottom">
+      <div class="camera-result" id="camera-result"></div>
+      <div class="button-row">
+        <button type="button" class="button" id="torch-button" hidden>Light on</button>
+        <button type="button" class="button primary big" id="camera-done">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- One dialog, filled in by app.js for each question or form -->
+  <dialog id="dialog">
+    <form method="dialog" id="dialog-form">
+      <h2 id="dialog-title"></h2>
+      <div id="dialog-body"></div>
+      <div class="dialog-buttons" id="dialog-buttons"></div>
+    </form>
+  </dialog>
+
+  <script src="defaults.js"></script>
+  <script src="gs1.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
