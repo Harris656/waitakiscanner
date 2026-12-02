@@ -3,7 +3,7 @@
 // so a new version (copied to the web host) is picked up the next time the app opens.
 // Change CACHE when files are added or removed, so old copies are cleaned up.
 // The email service is on another site, so its requests aren't touched here (see fetch).
-const CACHE = "pallet-scanner-lite-v2";
+const CACHE = "pallet-scanner-lite-v3";
 const FILES = [
   "./",
   "index.html",

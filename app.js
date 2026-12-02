@@ -4,7 +4,7 @@
 // Everything is saved on the device (localStorage), so it works with no network.
 "use strict";
 
-const APP_VERSION = "1.1.0";
+const APP_VERSION = "1.2.0";
 const KEYS = {
   settings: "psl.settings",
   batch: "psl.batch",      // the batch being scanned
@@ -1060,7 +1060,54 @@ function applyTheme() {
 
 // ------------------------------------------------------------------ camera
 // Uses the browser's built-in barcode reader (BarcodeDetector, in Chrome on Android).
-const camera = { stream: null, detector: null, timer: null, lastValue: "", lastSeen: 0, resultTimer: null };
+//
+// The camera is much less reliable than a handheld scanner on long carton barcodes: it
+// sometimes reads part of the barcode wrong, and it reads the same barcode many times a
+// second. So a read only counts once it has been seen exactly the same several times
+// (see makeCameraFilter), and only the part of the picture inside the box is read, so
+// the label's other barcodes are left alone.
+
+/**
+ * Decides which camera reads to act on. `see(values, now)` takes the barcodes read in one
+ * frame and returns the one to act on, or null.
+ * - confirmReads: identical reads needed (within windowMs of each other). A misread
+ *   hardly ever repeats exactly, so this stops wrong weights being added.
+ * - Reads with a wrong check digit are dropped straight away.
+ * - holdMs: a barcode already acted on is ignored while it stays in view (each sighting
+ *   extends this), so it's counted once, not again before the camera is moved.
+ * - pauseMs: nothing new is taken just after a beep, to give time to move to the next carton.
+ */
+function makeCameraFilter({ confirmReads = 3, windowMs = 1500, holdMs = 3000, pauseMs = 1200 } = {}) {
+  const counts = new Map();  // value -> {count, lastAt}: reads not confirmed yet
+  const handled = new Map(); // value -> last time seen, for barcodes already acted on
+  let pausedUntil = 0;
+  return {
+    see(values, now) {
+      let result = null;
+      for (const value of new Set(values)) {
+        if (handled.has(value) && now - handled.get(value) < holdMs) {
+          handled.set(value, now);
+          continue;
+        }
+        if (result || now < pausedUntil || !GS1.checkDigitsOk(value)) continue;
+        const entry = counts.get(value);
+        const count = entry && now - entry.lastAt < windowMs ? entry.count + 1 : 1;
+        counts.set(value, { count, lastAt: now });
+        if (count >= confirmReads) {
+          result = value;
+          handled.set(value, now);
+          counts.clear();
+          pausedUntil = now + pauseMs;
+        }
+      }
+      for (const [value, at] of handled) if (now - at >= holdMs) handled.delete(value);
+      for (const [value, entry] of counts) if (now - entry.lastAt >= windowMs) counts.delete(value);
+      return result;
+    },
+  };
+}
+
+const camera = { stream: null, detector: null, timer: null, filter: null, canvas: null, resultTimer: null, zoom: null };
 const cameraOpen = () => !$("camera").hidden;
 
 async function openCamera() {
@@ -1094,7 +1141,8 @@ async function openCamera() {
     return;
   }
   camera.detector = new BarcodeDetector({ formats: ["code_128"] });
-  camera.lastValue = "";
+  camera.filter = makeCameraFilter();
+  camera.canvas ||= document.createElement("canvas");
   const video = $("camera-video");
   video.srcObject = camera.stream;
   $("camera").hidden = false;
@@ -1103,10 +1151,37 @@ async function openCamera() {
   try { await video.play(); } catch { /* starts once the video is ready */ }
 
   const track = camera.stream.getVideoTracks()[0];
-  const torch = Boolean(track?.getCapabilities?.().torch);
-  $("torch-button").hidden = !torch;
+  const caps = track?.getCapabilities?.() || {};
+  // Keep refocusing as the camera moves between cartons (some phones default to fixed focus)
+  if (caps.focusMode?.includes("continuous")) {
+    track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {});
+  }
+  $("torch-button").hidden = !caps.torch;
   $("torch-button").textContent = "Light on";
+  // Zoom lets the phone be held further back, where it can focus, with the barcode still
+  // filling the box. Most phones can't focus closer than about 10 cm.
+  camera.zoom = caps.zoom && caps.zoom.max >= 2 ? { min: caps.zoom.min || 1, level: caps.zoom.min || 1 } : null;
+  $("zoom-button").hidden = !camera.zoom;
+  $("zoom-button").textContent = "Zoom in";
   scanFrame();
+}
+
+/** The part of the video frame inside the on-screen box (plus a margin), in video pixels. */
+function guideArea(video) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const shown = video.getBoundingClientRect();
+  const guide = $("camera-guide").getBoundingClientRect();
+  if (!vw || !vh || !shown.width || !guide.width) return null;
+  // The video is shown with object-fit: cover, so it's scaled up and its edges cut off
+  const scale = Math.max(shown.width / vw, shown.height / vh);
+  const offsetX = (shown.width - vw * scale) / 2;
+  const offsetY = (shown.height - vh * scale) / 2;
+  const marginX = guide.width * 0.05, marginY = guide.height * 0.25;
+  const x = Math.max(0, (guide.left - shown.left - marginX - offsetX) / scale);
+  const y = Math.max(0, (guide.top - shown.top - marginY - offsetY) / scale);
+  const w = Math.min(vw - x, (guide.width + 2 * marginX) / scale);
+  const h = Math.min(vh - y, (guide.height + 2 * marginY) / scale);
+  return w > 10 && h > 10 ? { x, y, w, h } : null;
 }
 
 async function scanFrame() {
@@ -1114,29 +1189,27 @@ async function scanFrame() {
   const video = $("camera-video");
   if (video.readyState >= 2) {
     try {
-      const codes = await camera.detector.detect(video);
-      const now = Date.now();
-      for (const code of codes) {
-        const value = code.rawValue || "";
-        if (!value) continue;
-        // Ignore a barcode while it stays in view, so one carton isn't counted twice
-        // (or beeped at as a duplicate) while the camera is still pointing at it.
-        if (value === camera.lastValue && now - camera.lastSeen < 2500) {
-          camera.lastSeen = now;
-          continue;
-        }
-        camera.lastValue = value;
-        camera.lastSeen = now;
+      let source = video;
+      const area = guideArea(video);
+      if (area) {
+        const canvas = camera.canvas;
+        canvas.width = Math.round(area.w);
+        canvas.height = Math.round(area.h);
+        canvas.getContext("2d").drawImage(video, area.x, area.y, area.w, area.h, 0, 0, canvas.width, canvas.height);
+        source = canvas;
+      }
+      const codes = await camera.detector.detect(source);
+      const value = camera.filter.see(codes.map((c) => c.rawValue).filter(Boolean), Date.now());
+      if (value && camera.stream) {
         const result = handleBarcode(value, { quiet: true });
         if (result) {
           if (result.kind === "ok") feedback(true);
-          showCameraResult(result.text, result.kind);
+          showCameraResult(result.kind === "ok" ? `${result.text} Move to the next carton.` : result.text, result.kind);
         }
-        break; // one barcode per frame keeps the messages readable
       }
     } catch { /* a frame that can't be read: try the next one */ }
   }
-  if (camera.stream) camera.timer = setTimeout(scanFrame, 120);
+  if (camera.stream) camera.timer = setTimeout(scanFrame, 100);
 }
 
 function showCameraResult(text, kind) {
@@ -1169,6 +1242,18 @@ async function toggleTorch() {
     await track.applyConstraints({ advanced: [{ torch: on }] });
     $("torch-button").textContent = on ? "Light off" : "Light on";
   } catch { $("torch-button").hidden = true; }
+}
+
+async function toggleZoom() {
+  const track = camera.stream?.getVideoTracks()[0];
+  if (!track || !camera.zoom) return;
+  const zoomIn = camera.zoom.level === camera.zoom.min;
+  const level = zoomIn ? 2 : camera.zoom.min;
+  try {
+    await track.applyConstraints({ advanced: [{ zoom: level }] });
+    camera.zoom.level = level;
+    $("zoom-button").textContent = zoomIn ? "Zoom out" : "Zoom in";
+  } catch { $("zoom-button").hidden = true; }
 }
 
 // ------------------------------------------------------------------ start up
@@ -1221,6 +1306,7 @@ function setup() {
   $("camera-button").addEventListener("click", openCamera);
   $("camera-done").addEventListener("click", () => goBack());
   $("torch-button").addEventListener("click", toggleTorch);
+  $("zoom-button").addEventListener("click", toggleZoom);
   $("manual-button").addEventListener("click", addWeightByHand);
   $("type-button").addEventListener("click", typeBarcode);
   $("remove-mode-button").addEventListener("click", () => setRemoveMode(!state.removeMode));

@@ -123,6 +123,13 @@ Upload everything in this folder **except `tests/` and `apps-script/`**:
    (it's in the emails and the CSV file name), and press **Send a test email**.
 4. Tap **Camera** once and allow camera access, if the camera will be used.
 
+**Camera scanning** is slower than a scanner on purpose: a barcode only counts once it has
+been read exactly the same three times (about half a second of holding still), its product
+number's check digit must be right, and only the barcode inside the box is read. A barcode
+stays ignored while it's in view, so it's never counted twice. If it won't read, use
+**Zoom in** and hold the phone further back (phones can't focus closer than about 10 cm),
+or **Light on** in dim areas.
+
 **Hardware scanners** must be set to keyboard output and press **Enter** after each scan
 (on Zebra devices: DataWedge → Keystroke output, with the Enter key added). The on-screen
 keyboard stays hidden when the scan box is tapped, so it doesn't cover the screen.

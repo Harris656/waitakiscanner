@@ -155,14 +155,15 @@
   <!-- ============================================================ Camera -->
   <div class="camera" id="camera" hidden>
     <video id="camera-video" playsinline muted></video>
-    <div class="camera-guide" aria-hidden="true"></div>
+    <div class="camera-guide" id="camera-guide" aria-hidden="true"></div>
     <div class="camera-top">
-      <span id="camera-hint">Fill the box with the barcode, side to side</span>
+      <span id="camera-hint">Fill the box with the barcode, side to side, and hold still until it beeps</span>
     </div>
     <div class="camera-bottom">
       <div class="camera-result" id="camera-result"></div>
       <div class="button-row">
         <button type="button" class="button" id="torch-button" hidden>Light on</button>
+        <button type="button" class="button" id="zoom-button" hidden>Zoom in</button>
         <button type="button" class="button primary big" id="camera-done">Done</button>
       </div>
     </div>

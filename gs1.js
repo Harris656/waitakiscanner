@@ -94,7 +94,28 @@ const GS1 = (() => {
   /** Barcode text for showing on screen / in the email (separators removed). */
   const display = (barcode) => (barcode || "").split(GS).join("");
 
-  return { parse, extractWeight, display, GS };
+  /** GS1 check digit: the last digit makes the weighted sum (3,1,3,1… from the right)
+   *  a multiple of 10. */
+  function checkDigitOk(digits) {
+    const body = digits.slice(0, -1);
+    let sum = 0;
+    for (let i = 0; i < body.length; i++) sum += Number(body[body.length - 1 - i]) * (i % 2 === 0 ? 3 : 1);
+    return (10 - (sum % 10)) % 10 === Number(digits[digits.length - 1]);
+  }
+
+  /** False if the barcode starts with an SSCC (00) or GTIN (01/02) whose check digit is
+   *  wrong, which means it was misread. Only used for camera reads: the camera can
+   *  misread part of a long barcode, which a handheld scanner doesn't. */
+  function checkDigitsOk(barcode) {
+    let data = barcode.trim();
+    for (const prefix of SYMBOLOGY_PREFIXES) {
+      if (data.startsWith(prefix)) { data = data.slice(prefix.length); break; }
+    }
+    const match = /^00(\d{18})/.exec(data) || /^0[12](\d{14})/.exec(data);
+    return match ? checkDigitOk(match[1]) : true;
+  }
+
+  return { parse, extractWeight, display, checkDigitsOk, GS };
 })();
 
 /** Base weight x dryer multiplier, rounded down to a whole kg.

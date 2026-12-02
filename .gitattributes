@@ -1,0 +1,3 @@
+# Store text files with Unix line endings (the GitHub website upload had made them Windows ones)
+* text=auto
+*.png binary
