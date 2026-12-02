@@ -2,7 +2,8 @@
 // Files are served from the saved copy straight away and refreshed in the background,
 // so a new version (copied to the web host) is picked up the next time the app opens.
 // Change CACHE when files are added or removed, so old copies are cleaned up.
-const CACHE = "pallet-scanner-lite-v1";
+// The email service is on another site, so its requests aren't touched here (see fetch).
+const CACHE = "pallet-scanner-lite-v2";
 const FILES = [
   "./",
   "index.html",
@@ -10,6 +11,7 @@ const FILES = [
   "app.js",
   "gs1.js",
   "defaults.js",
+  "config.js",
   "manifest.webmanifest",
   "icons/icon-192.png",
   "icons/icon-512.png",

@@ -76,7 +76,7 @@
     <!-- Above the list, so it can be reached without scrolling past every carton -->
     <section class="finish-row">
       <button type="button" class="button danger-outline" id="clear-button">Clear batch</button>
-      <button type="button" class="button primary big" id="finish-button">Finish batch &amp; email</button>
+      <button type="button" class="button primary big" id="finish-button">Finish batch</button>
     </section>
 
     <section class="panel list-panel">
@@ -118,11 +118,11 @@
           <input id="tolerance-input" type="number" inputmode="decimal" min="0" step="any" required>
           <small class="hint">How far over the target a batch can be and still count as "Target reached".</small>
         </label>
-        <label class="field">
-          <span>Email batch summaries to</span>
-          <textarea id="email-input" rows="3" placeholder="name@example.com"></textarea>
-          <small class="hint">One email address per line.</small>
-        </label>
+        <div class="field">
+          <span>Emailing batch summaries</span>
+          <small class="hint" id="email-status"></small>
+          <button type="button" class="button" id="test-email-button">Send a test email</button>
+        </div>
         <label class="field">
           <span>Device name</span>
           <input id="device-input" type="text" placeholder="e.g. Dryer room tablet">
@@ -177,6 +177,7 @@
     </form>
   </dialog>
 
+  <script src="config.js"></script>
   <script src="defaults.js"></script>
   <script src="gs1.js"></script>
   <script src="app.js"></script>

@@ -201,6 +201,8 @@ dialog::backdrop { background: rgb(0 0 0 / 0.6); }
 .summary dt { color: var(--muted); }
 .summary dd { margin: 0; font-weight: 600; }
 .warning-text { color: var(--danger); font-weight: 600; }
+.warn-text, .settings-list .warn-text { color: var(--warn); font-weight: 600; }
+.icon-button.warn { color: var(--warn); border-color: var(--warn); }
 
 /* ------------------------------------------------------------- camera */
 .camera { position: fixed; inset: 0; z-index: 20; background: #000; color: #FFF; }

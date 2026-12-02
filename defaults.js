@@ -54,5 +54,5 @@ const DEFAULT_SETTINGS = {
     { name: "TD2", multiplier: 1, products: ["Beef Bone"] },
   ],
   overweightTolerance: 50,
-  emailTo: ["harris@waitakibio.co.nz"],
+  // Who gets the batch emails is set in the email service (apps-script/Code.gs), not here.
 };

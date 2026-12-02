@@ -63,9 +63,14 @@
     const w = frame.contentWindow, d = frame.contentDocument;
     const st = () => w.eval("state");
     const $ = (id) => d.getElementById(id);
-    const sent = [];
-    w.eval("sendEmail = function (record) { window.__sent.push(mailtoUrl(record, recipients())); return true; }");
-    w.__sent = sent;
+    // Stand-in for the email service: records what the app sends, or fails like no network
+    const posts = [];
+    w.eval("EMAIL_SERVICE.url = 'https://script.example/exec'");
+    w.fetch = async (url, options) => {
+      if (w.__offline) throw new TypeError("Failed to fetch");
+      posts.push(JSON.parse(options.body));
+      return { status: 200, json: async () => ({ ok: true }) };
+    };
 
     function scan(code) {
       const input = $("barcode-input");
@@ -152,19 +157,51 @@
     d.body.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     check("scan typed with box unfocused is added", st().batch.scans.length, 4);
 
-    // Finish & email
+    // Finish with no network: kept, waiting, then sent when the network comes back
+    w.__offline = true;
     $("finish-button").click();
-    await pressDialog("Finish & email");
-    check("email opened once", sent.length, 1);
-    const url = decodeURIComponent(sent[0] || "");
-    check("email goes to the default address", url.startsWith("mailto:harris@waitakibio.co.nz?subject="), true);
-    check("email subject", /Batch: Beef Liver in 501, 652\.35 kg of 625 kg \(Target reached\)/.test(url), true);
-    check("email lists removed carton", /Removed during the batch/.test(url), true);
+    await pressDialog("Finish batch");
+    await wait(50);
+    check("offline: nothing sent", posts.length, 0);
+    check("offline: waiting to send", st().history[0].sendStatus, "waiting");
+    check("offline: message says so", /not emailed yet\. No network/.test($("message").textContent), true);
+    check("offline: History button shows it", $("history-button").textContent, "History (1 to send)");
+    w.__offline = false;
+    w.dispatchEvent(new w.Event("online"));
+    await wait(50);
+    check("back online: sent once", posts.length, 1);
+    check("back online: marked sent", st().history[0].sendStatus, "sent");
+    check("History button back to normal", $("history-button").textContent, "History");
+    const post = posts[0] || {};
+    check("sends the secret code", post.key, "44Shm5XIb5KHhEDG6N9f6RNI");
+    check("sends the batch id", post.id, st().history[0].id);
+    check("subject", post.subject, "Batch: Beef Liver in 501, 652.35 kg of 625 kg (Target reached)");
+    check("body lists removed carton", /Removed during the batch/.test(post.body), true);
+    check("CSV file name like the laptop's", /^summary_Android_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.csv$/.test(post.filename), true);
+    const csvLines = (post.csv || "").split("\r\n");
+    check("CSV header", csvLines[0], "Station,Product,Dryer,Target weight,Status,Batch started,Item,Cartons,Weight (kg),Scanned at");
+    check("CSV has a row per carton", csvLines.filter(Boolean).length, 5);
+    check("CSV carton row", csvLines[1].split(",").slice(0, 9).join(","),
+      "Android,Beef Liver,501,625 kg,Target reached," + csvLines[1].split(",")[5] + ",0109412345678901310206000010A1,1,600.00");
+    check("CSV hand-entered row", csvLines[3].split(",").slice(6, 9).join(","), "Manual entry,1,12.35");
     check("new empty batch", st().batch.scans.length, 0);
     check("history has the batch", st().history.length, 1);
     check("batch count for sorting", st().counts["Beef Liver"], 1);
     choose("dryer-select", "YM200");
     check("Beef Liver now first", $("product-select").options[0].value, "Beef Liver");
+
+    // Email again from History
+    $("history-button").click();
+    await wait(30);
+    check("history shows it was emailed", /Emailed/.test(d.querySelector("#history-list li").textContent), true);
+    d.querySelector("#history-list li").click();
+    await pressDialog("Email again");
+    await wait(50);
+    check("email again sends", posts.length, 2);
+    check("email again asks the script not to skip it", posts[1]?.resend, true);
+    await pressDialog("OK");
+    w.history.back();
+    await wait(80);
 
     // Settings: change a product weight; target follows
     $("settings-button").click();
@@ -192,9 +229,6 @@
     [...inputs].find((i) => i.value === "Hoki").checked = true;
     await pressDialog("Save");
     check("dryer added", st().settings.dryers.at(-1), { name: "XD9", multiplier: 0.8, products: ["Hoki"] });
-    $("email-input").value = "a@b.co\nnot-an-email";
-    $("email-input").dispatchEvent(new w.Event("input"));
-    check("only valid emails saved", st().settings.emailTo, ["a@b.co"]);
     w.history.back();
     await wait(80);
     choose("dryer-select", "XD9");
@@ -208,7 +242,34 @@
     check("cleared carton kept as record", st().batch.removed.length, 1);
   }
 
-  appTests().catch((err) => check("app tests ran without error: " + err.message, false, true))
+  async function scriptTests() {
+    const mails = [];
+    const cache = new Map();
+    let mailFails = false;
+    window.MailApp = { sendEmail: (m) => { if (mailFails) throw new Error("Service invoked too many times for one day: email."); mails.push(m); } };
+    window.LockService = { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) };
+    window.CacheService = { getScriptCache: () => ({ get: (k) => cache.get(k) || null, put: (k, v) => cache.set(k, v) }) };
+    window.Utilities = { newBlob: (data, type, name) => ({ data, type, name }) };
+    window.ContentService = { MimeType: { JSON: "json" }, createTextOutput: (text) => ({ text, setMimeType() { return this; } }) };
+    (0, eval)(await (await fetch("../apps-script/Code.gs")).text());
+    const post = (data) => JSON.parse(doPost({ postData: { contents: JSON.stringify(data) } }).text);
+    const good = { key: "44Shm5XIb5KHhEDG6N9f6RNI", id: "b1", subject: "Batch: x", body: "hello", csv: "a,b\r\n", filename: "summary_Android_2026-12-02_11-02-33.csv" };
+
+    check("script: wrong code refused", post({ ...good, key: "nope" }), { ok: false, error: "wrong-key" });
+    check("script: good batch sent", post(good), { ok: true });
+    check("script: emails the address set in the script", mails[0]?.to, "harris@waitakibio.co.nz");
+    check("script: CSV attached with BOM", [mails[0]?.attachments[0].name, mails[0]?.attachments[0].data], [good.filename, "\uFEFFa,b\r\n"]);
+    check("script: same batch again isn't emailed twice", [post(good), mails.length], [{ ok: true, duplicate: true }, 1]);
+    check("script: resend is emailed", [post({ ...good, resend: true }).ok, mails.length], [true, 2]);
+    check("script: bad file name refused", post({ ...good, id: "b2", filename: "../x.exe" }).ok, false);
+    mailFails = true;
+    const limit = post({ ...good, id: "b3" });
+    check("script: Gmail limit reported, not lost", [limit.ok, /too many times/.test(limit.error)], [false, true]);
+    check("script: browser check", JSON.parse(doGet().text).ok, true);
+  }
+
+  scriptTests().catch((err) => check("script tests ran without error: " + err.message, false, true))
+    .then(() => appTests()).catch((err) => check("app tests ran without error: " + err.message, false, true))
     .finally(() => {
       document.getElementById("summary").textContent = `${passed} passed, ${failed} failed`;
       document.title = failed ? "FAILED" : "PASSED";

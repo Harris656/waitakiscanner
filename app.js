@@ -4,7 +4,7 @@
 // Everything is saved on the device (localStorage), so it works with no network.
 "use strict";
 
-const APP_VERSION = "1.0.0";
+const APP_VERSION = "1.1.0";
 const KEYS = {
   settings: "psl.settings",
   batch: "psl.batch",      // the batch being scanned
@@ -553,9 +553,13 @@ async function clearBatch() {
 }
 
 // ------------------------------------------------------------------ finishing and email
-function recipients() {
-  return (state.settings.emailTo || []).filter(Boolean);
-}
+// Finished batches are sent to the email service (a Google Apps Script, see config.js),
+// which emails the summary with a CSV attached. A batch is saved in History first with
+// sendStatus "waiting", and sent in the background: straight away, and again whenever
+// the device comes back online, until it goes through.
+const RETRY_EVERY_MS = 2 * 60 * 1000;
+const SEND_TIMEOUT_MS = 30 * 1000;
+const emailReady = () => Boolean(EMAIL_SERVICE.url && EMAIL_SERVICE.key);
 
 function summaryList(record) {
   const status = batchStatus(record.total, record.target, record.allowance);
@@ -587,6 +591,7 @@ function buildRecord() {
   };
 }
 
+// Power Automate picks the emails out by this subject start, so keep it as "Batch:"
 function emailSubject(record) {
   const status = batchStatus(record.total, record.target, record.allowance);
   return `Batch: ${record.product || "No product"} in ${record.dryer || "no dryer"}, ` +
@@ -597,7 +602,7 @@ function emailSubject(record) {
 function emailBody(record) {
   const status = batchStatus(record.total, record.target, record.allowance);
   const lines = [
-    "Batch summary from Pallet Scanner Lite",
+    "Batch summary from Pallet Scanner Lite. The cartons are also in the attached CSV.",
     "",
     `Product:  ${record.product || "–"}`,
     `Dryer:    ${record.dryer || "–"}` + (record.multiplier != null ? ` (multiplier ${fmtNum(record.multiplier)})` : ""),
@@ -624,19 +629,122 @@ function emailBody(record) {
   return lines.join("\r\n");
 }
 
-function mailtoUrl(record, to) {
-  const addresses = to.map((a) => encodeURIComponent(a).replace(/%40/g, "@")).join(",");
-  return `mailto:${addresses}?subject=${encodeURIComponent(emailSubject(record))}` +
-    `&body=${encodeURIComponent(emailBody(record))}`;
+/** Local date and time as 2026-12-02 11:02:33, the same as the laptop's CSV. */
+function stamp(iso) {
+  const d = new Date(iso);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-/** Open the email app with the summary filled in. The operator presses Send.
- *  (A web app can't send email by itself without a mail server.) */
-function sendEmail(record) {
-  const to = recipients();
-  if (!to.length) return false;
-  window.location.href = mailtoUrl(record, to);
-  return true;
+/** One CSV cell. Long numbers are written as ="..." so Excel keeps them as text instead
+ *  of 1.23E+15 or dropping leading zeros (the same as report_csv.py on the laptops). */
+function csvCell(value) {
+  let text = String(value ?? "");
+  if (/^\d+$/.test(text) && (text.length > 11 || (text.length > 1 && text.startsWith("0")))) {
+    text = `="${text}"`;
+  }
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+/** Same columns as the laptop's CSV, without ME/ED numbers: one row per carton, with the
+ *  batch details on every row so files can be sorted, filtered or combined. */
+function buildCsv(record) {
+  const status = batchStatus(record.total, record.target, record.allowance);
+  const info = [
+    record.deviceName || "Android",
+    record.product,
+    record.dryer,
+    record.target ? `${record.target} kg` : "",
+    status.text,
+    stamp(record.startedAt),
+  ];
+  const rows = [["Station", "Product", "Dryer", "Target weight", "Status", "Batch started",
+    "Item", "Cartons", "Weight (kg)", "Scanned at"]];
+  for (const s of record.scans) {
+    rows.push([...info, s.barcode ? GS1.display(s.barcode) : "Manual entry", 1, s.weight.toFixed(2), stamp(s.at)]);
+  }
+  return rows.map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+
+function csvFilename(record) {
+  const station = (record.deviceName || "Android").replace(/[^\w.-]+/g, "_").slice(0, 40);
+  const when = stamp(record.finishedAt).replace(" ", "_").replace(/:/g, "-");
+  return `summary_${station}_${when}.csv`;
+}
+
+/** Send one email through the service. Resolves to {ok} or {ok: false, offline?, error}. */
+async function postToEmailService(payload) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SEND_TIMEOUT_MS);
+  try {
+    // text/plain, not application/json: Apps Script can't answer the extra "preflight"
+    // request browsers make before sending JSON to another site.
+    const response = await fetch(EMAIL_SERVICE.url, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({ key: EMAIL_SERVICE.key, ...payload }),
+      signal: controller.signal,
+    });
+    try {
+      return await response.json();
+    } catch {
+      return { ok: false, error: `the email service answered with an error (${response.status})` };
+    }
+  } catch {
+    return { ok: false, offline: true };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sendProblem(result) {
+  if (!emailReady()) return "Email isn't set up in this app yet (config.js).";
+  if (result.offline) return "No network. It will be sent automatically when the device is back online.";
+  if (result.error === "wrong-key") return "The email service refused it: the code in config.js doesn't match the script.";
+  return `The email service had a problem (${result.error}). It will try again in a few minutes.`;
+}
+
+let sending = null;
+
+/** Send every batch that's waiting, oldest first. Stops at the first failure.
+ *  Resolves to null if all went, or the problem in plain English. */
+function sendWaiting() {
+  if (sending) return sending; // already sending: wait for that instead of sending twice
+  sending = (async () => {
+    const waiting = state.history.filter((r) => r.sendStatus === "waiting").reverse();
+    let problem = waiting.length && !emailReady() ? sendProblem({}) : null;
+    for (const record of problem ? [] : waiting) {
+      const result = await postToEmailService({
+        id: record.id,
+        resend: Boolean(record.resend),
+        subject: emailSubject(record),
+        body: emailBody(record),
+        csv: buildCsv(record),
+        filename: csvFilename(record),
+      });
+      if (result.ok) {
+        record.sendStatus = "sent";
+        record.sentAt = nowIso();
+        delete record.resend;
+        delete record.sendError;
+      } else {
+        problem = sendProblem(result);
+        record.sendError = problem;
+      }
+      save(KEYS.history, state.history);
+      if (problem) break;
+    }
+    updateWaitingCount();
+    if (!$("history-screen").hidden && !dialogOpen()) renderHistory();
+    return problem;
+  })().finally(() => { sending = null; });
+  return sending;
+}
+
+function updateWaitingCount() {
+  const waiting = state.history.filter((r) => r.sendStatus === "waiting").length;
+  $("history-button").textContent = waiting ? `History (${waiting} to send)` : "History";
+  $("history-button").classList.toggle("warn", waiting > 0);
 }
 
 async function finishBatch() {
@@ -646,19 +754,19 @@ async function finishBatch() {
   }
   const record = buildRecord();
   const status = batchStatus(record.total, record.target, record.allowance);
-  const to = recipients();
   const body = [summaryList(record)];
   if (status.key === "under") body.push(el("p", { class: "warning-text" }, `This batch is under the target: ${status.detail}.`));
   if (status.key === "over") body.push(el("p", { class: "warning-text" }, `This batch is over the allowance: ${status.detail}`));
   if (status.key === "invalid") body.push(el("p", { class: "warning-text" }, "There's no target weight for this batch."));
-  body.push(el("p", {}, to.length
-    ? `Your email app will open with the summary for ${to.join(", ")}. Press Send in the email app.`
-    : "No email address is set up in Settings, so no email will be sent. The batch will be kept in History."));
+  body.push(el("p", {}, emailReady()
+    ? "The summary will be emailed automatically."
+    : "Email isn't set up in this app yet. The batch will be kept in History and emailed once it is."));
 
-  const ok = await confirmAction("Finish this batch?", body, to.length ? "Finish & email" : "Finish batch");
+  const ok = await confirmAction("Finish this batch?", body, "Finish batch");
   if (!ok) return;
 
-  // Save first, so the batch is safe even if the email app is closed without sending
+  // Saved before sending, so the batch is safe whatever happens to the email
+  record.sendStatus = "waiting";
   state.history.unshift(record);
   state.history.length = Math.min(state.history.length, HISTORY_LIMIT);
   save(KEYS.history, state.history);
@@ -671,21 +779,30 @@ async function finishBatch() {
   setRemoveMode(false, false);
   refreshDropdowns(false); // the product order may have changed
   renderBatch();
-  if (sendEmail(record)) {
-    showMessage("Batch finished. If the email didn't send, open History to send it again.", false);
-  } else {
-    showMessage("Batch finished and kept in History. Add an email address in Settings to send summaries.", false);
-  }
+  updateWaitingCount();
+  showMessage("Batch finished. Sending the summary…", false);
+
+  await sendWaiting();
+  if (record.sendStatus === "sent") showMessage("Batch finished and the summary was emailed.", false);
+  else showMessage(`Batch finished and saved, but not emailed yet. ${record.sendError || ""}`, false);
 }
 
 // ------------------------------------------------------------------ history
+function sendStatusText(record) {
+  if (record.sendStatus === "sent") return `Emailed ${fmtDateTime(record.sentAt)}`;
+  if (record.sendStatus === "waiting") return "Waiting to be emailed";
+  return ""; // finished before automatic email was added
+}
+
 function renderHistory() {
   const items = state.history.map((record) => {
     const status = batchStatus(record.total, record.target, record.allowance);
+    const waiting = record.sendStatus === "waiting";
     return el("li", { onclick: () => showRecord(record) },
       el("div", {},
         el("div", { class: "main" }, `${record.product || "No product"} · ${record.dryer || "no dryer"}`),
-        el("div", { class: "sub" }, `${fmtDateTime(record.finishedAt)} · ${plural(record.scans.length, "carton")}`)),
+        el("div", { class: "sub" }, `${fmtDateTime(record.finishedAt)} · ${plural(record.scans.length, "carton")}`),
+        el("div", { class: waiting ? "sub warn-text" : "sub" }, sendStatusText(record))),
       el("div", { class: "side" },
         el("div", {}, `${fmtKg(record.total)} kg`),
         el("span", { class: `chip ${status.key}` }, status.text)));
@@ -695,19 +812,53 @@ function renderHistory() {
 }
 
 async function showRecord(record) {
-  const to = recipients();
+  const waiting = record.sendStatus === "waiting";
+  const body = [summaryList(record)];
+  const sent = sendStatusText(record);
+  if (sent) body.push(el("p", { class: waiting ? "warn-text" : "hint" }, sent + "."));
+  if (waiting && record.sendError) body.push(el("p", { class: "hint" }, record.sendError));
   const answer = await openDialog({
     title: fmtDateTime(record.finishedAt),
-    body: [summaryList(record),
-      el("p", { class: "hint" }, to.length ? `Emails go to ${to.join(", ")}.` : "No email address is set up in Settings.")],
+    body,
     buttons: [
       { label: "Close", value: null },
-      { label: "Email again", value: "email", primary: true, class: "primary" },
+      { label: waiting ? "Send now" : "Email again", value: "email", primary: true, class: "primary" },
     ],
   });
-  if (answer === "email" && !sendEmail(record)) {
-    await confirmAction("No email address", "Add an email address in Settings > General first.", "OK");
+  if (answer !== "email") return;
+  if (!waiting) record.resend = true; // the script would otherwise skip a batch it has sent
+  record.sendStatus = "waiting";
+  save(KEYS.history, state.history);
+  renderHistory();
+  updateWaitingCount();
+  const problem = await sendWaiting();
+  await confirmAction(problem ? "Not emailed yet" : "Emailed",
+    problem || "The summary was emailed.", "OK");
+}
+
+async function sendTestEmail() {
+  if (!emailReady()) {
+    await confirmAction("Email isn't set up", "Fill in the email service address in config.js first (see README).", "OK");
+    return;
   }
+  const button = $("test-email-button");
+  button.disabled = true;
+  button.textContent = "Sending…";
+  const now = nowIso();
+  const device = state.settings.deviceName || "Android";
+  const result = await postToEmailService({
+    id: "test-" + makeId(),
+    subject: `Test from Pallet Scanner Lite (${device})`,
+    body: `This is a test email from Pallet Scanner Lite on ${device}, sent ${fmtDateTime(now)}.\r\n` +
+      "If you can read this, finished batches will be emailed. (Power Automate ignores this one: " +
+      "its subject doesn't start with \"Batch:\".)",
+    csv: "Test,Sent at\r\nIt works," + stamp(now) + "\r\n",
+    filename: "test.csv",
+  });
+  button.disabled = false;
+  button.textContent = "Send a test email";
+  await confirmAction(result.ok ? "Test email sent" : "Test email not sent",
+    result.ok ? "Check the inbox it goes to. It can take a minute to arrive." : sendProblem(result), "OK");
 }
 
 // ------------------------------------------------------------------ settings
@@ -728,7 +879,9 @@ function renderSettings() {
       el("span", { class: "side" }, `× ${fmtNum(d.multiplier)}`))));
 
   $("tolerance-input").value = s.overweightTolerance;
-  $("email-input").value = (s.emailTo || []).join("\n");
+  $("email-status").textContent = emailReady()
+    ? "Finished batches are emailed automatically, with a CSV attached. Who they go to is set in the email service (see README)."
+    : "Not set up yet: the email service address needs filling in (config.js, see README). Batches are kept until it is.";
   $("device-input").value = s.deviceName || "";
   $("theme-select").value = s.theme;
   $("version-output").textContent = `Version ${APP_VERSION}. Settings and batches are saved on this device only.`;
@@ -880,17 +1033,7 @@ function setupGeneralSettings() {
     if (ok) { s.overweightTolerance = value; saveSettings(); }
   });
 
-  const email = $("email-input");
-  const emailHint = email.parentElement.querySelector(".hint");
-  email.addEventListener("input", () => {
-    const entries = email.value.split(/[\s,;]+/).filter(Boolean);
-    const good = entries.filter((e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e));
-    const bad = entries.filter((e) => !good.includes(e));
-    s.emailTo = good;
-    saveSettings();
-    emailHint.textContent = bad.length ? `Not an email address, so not saved: ${bad.join(", ")}` : "One email address per line.";
-    emailHint.classList.toggle("warning-text", bad.length > 0);
-  });
+  $("test-email-button").addEventListener("click", sendTestEmail);
 
   $("device-input").addEventListener("input", (e) => { s.deviceName = e.target.value.trim(); saveSettings(); });
   $("theme-select").addEventListener("change", (e) => { s.theme = e.target.value; saveSettings(); applyTheme(); });
@@ -898,13 +1041,13 @@ function setupGeneralSettings() {
 
   $("reset-button").addEventListener("click", async () => {
     const ok = await confirmAction("Reset settings?", [
-      "This puts the products, dryers, overweight allowance and email addresses back to how they were when the app was installed.",
+      "This puts the products, dryers and overweight allowance back to how they were when the app was installed.",
       "Changes you've made to them will be lost. Batches and History are not affected.",
     ], "Reset settings", true);
     if (!ok) return;
     const fresh = clone(DEFAULT_SETTINGS);
     Object.assign(s, { products: fresh.products, dryers: fresh.dryers,
-      overweightTolerance: fresh.overweightTolerance, emailTo: fresh.emailTo });
+      overweightTolerance: fresh.overweightTolerance });
     settingsChanged();
   });
 }
@@ -1095,7 +1238,7 @@ function setup() {
 
   // Coming back to the app (e.g. after sending the email): ready to scan again
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") focusScan();
+    if (document.visibilityState === "visible") { focusScan(); sendWaiting(); }
     else if (cameraOpen()) goBack(); // don't leave the camera running in the background
   });
 
@@ -1105,6 +1248,14 @@ function setup() {
 
   history.replaceState(null, "");
   showScreen("scan");
+
+  // Batches not emailed yet (no network when they were finished): keep trying
+  updateWaitingCount();
+  sendWaiting();
+  window.addEventListener("online", () => sendWaiting());
+  setInterval(() => {
+    if (state.history.some((r) => r.sendStatus === "waiting")) sendWaiting();
+  }, RETRY_EVERY_MS);
 
   // Ask Android not to clear the saved batches when space is low
   navigator.storage?.persist?.().catch(() => {});
