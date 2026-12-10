@@ -2,8 +2,11 @@
 // Files are served from the saved copy straight away and refreshed in the background,
 // so a new version (copied to the web host) is picked up the next time the app opens.
 // Change CACHE when files are added or removed, so old copies are cleaned up.
+// Files are always checked with the web host (cache "no-cache" / "reload"), not taken from
+// the browser's own short-term store: GitHub Pages lets browsers keep files for 10 minutes,
+// which after an update gave a mix of new and old files (new screen, old styles).
 // The email service is on another site, so its requests aren't touched here (see fetch).
-const CACHE = "pallet-scanner-lite-v3";
+const CACHE = "pallet-scanner-lite-v4";
 const FILES = [
   "./",
   "index.html",
@@ -19,7 +22,7 @@ const FILES = [
 ];
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(FILES)).then(() => self.skipWaiting()));
+  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(FILES.map((f) => new Request(f, { cache: "reload" })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (event) => {
@@ -36,7 +39,7 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     caches.open(CACHE).then(async (cache) => {
       const saved = await cache.match(request, { ignoreSearch: true });
-      const fresh = fetch(request)
+      const fresh = fetch(request, { cache: "no-cache" })
         .then((response) => {
           if (response.ok) cache.put(request, response.clone());
           return response;

@@ -16,17 +16,22 @@ What it does:
   records the numbers in the boxes when it's scanned, the same as the laptops. The boxes
   keep their numbers for the next batch. If a carton is scanned while the cursor is still
   in an ME/ED box, it's added as a carton and the number is put back.
+- Each carton in the list shows its ME and ED numbers. **Totals by ME/ED number** (cartons
+  and weight for each combination) are shown as you go, worked out from the cartons on the
+  list, so removing or clearing cartons takes them off. The row for the numbers in the boxes
+  is marked with a blue bar.
 - Duplicates are refused. Cartons can be removed by tapping them or by scanning them.
   Weights can be added by hand.
-- **Finish batch** sends two emails automatically:
-  - the **summary**, with a CSV attached: one row per carton, the same columns as the
-    laptops' CSV (`summary_….csv`);
-  - the **ME/ED totals**: cartons and weight for each ME/ED combination, also with a CSV
-    (`totals_….csv`).
+- **Finish batch** emails the batch automatically: one formatted email (result, batch
+  details, the source breakdown and every carton, in tables) with two CSVs attached:
+  - **Scan Summary** `<product> <date time>.csv`: one row per carton, the same columns as
+    the laptops' CSV;
+  - **Source Breakdown** `<product> <date time>.csv`: cartons and weight for each ME/ED
+    combination.
 
-  If there's no network, the batch waits and is sent as soon as the device is back online.
-  The two are sent separately, so if the network drops between them only the missing one
-  is sent again.
+  The time is in the file names so two batches of the same product on one day don't
+  overwrite each other. If there's no network, the batch waits and is sent as soon as the
+  device is back online.
 - Settings: products and their weights, dryers (multiplier and products), overweight
   allowance, device name, dark/light colours, and a **Send a test email** button.
 - History of finished batches on that device, showing whether each was emailed, with
@@ -39,14 +44,14 @@ Scanning a pallet label shows a message asking for the cartons to be scanned ins
 
 ```
 Android app  --(batch, over the internet)-->  Google Apps Script in a Gmail account
-             --(email with CSV attached)-->   your Outlook inbox
-             --(Power Automate)-->            CSV saved in OneDrive / SharePoint
+             --(email with 2 CSVs attached)--> your Outlook inbox
+             --(Power Automate)-->             CSVs saved in OneDrive / SharePoint
 ```
 
 A web app can't send email by itself, so a small script in a Gmail account does it.
 The app sends the batch to the script's web address; the script checks a secret code and
 emails it **only to the addresses written in the script** (so someone who found the
-address couldn't use it to email anyone else). Power Automate then saves the attachment.
+address couldn't use it to email anyone else). Power Automate then saves the attachments.
 
 ## Files
 
@@ -78,7 +83,12 @@ address couldn't use it to email anyone else). Power Automate then saves the att
      the app isn't verified, because you wrote it: **Advanced → Go to … (unsafe)** → **Allow**.
 5. Copy the **Web app URL** (ends in `/exec`) into `url` in `config.js`.
 6. Check: open that URL in a browser. It should show
-   `{"ok":true,"service":"Pallet Scanner Lite email service"}`.
+   `{"ok":true,"service":"Pallet Scanner Lite email service","version":2}`.
+
+**Version 2 of the script** (app version 1.5 and later) sends both CSVs in one formatted
+email. If the app says *"The email script needs updating"*, the script is still version 1:
+paste in the new `Code.gs` and deploy a new version as below. Batches wait on the device
+until then, and nothing is lost. Version 2 still accepts batches from older app versions.
 
 **Changing the script later** (e.g. adding a recipient): edit it, save, then
 **Deploy → Manage deployments** → pencil → Version: **New version** → **Deploy**. That keeps
@@ -106,15 +116,15 @@ At **make.powerautomate.com**, signed in with your work account:
    Power Automate puts this inside an **Apply to each** automatically; that's fine.
 4. Optional: **Move email (V2)** with Message Id → a "Pallet Scanner" folder, to keep the
    inbox tidy.
-5. **Save**, then finish a test batch in the app and check the file appears.
+5. **Save**, then finish a test batch in the app and check both files appear.
 
-These are all standard connectors, so no premium licence is needed. Each batch makes two
-files, like `summary_Dryer_tablet_2026-12-02_11-02-33.csv` (every carton) and
-`totals_Dryer_tablet_2026-12-02_11-02-33.csv` (ME/ED totals), so they don't clash.
+These are all standard connectors, so no premium licence is needed. Each batch email has two
+files, e.g. `Scan Summary Beef Bone 2026-12-11 09-48-42.csv` (every carton) and
+`Source Breakdown Beef Bone 2026-12-11 09-48-42.csv` (ME/ED totals).
 
 To save the two kinds in different folders: inside the **Apply to each**, add a
-**Condition**: Attachments Name *starts with* `totals_`. Put a **Create file** for the totals
-folder under **If yes**, and one for the summaries folder under **If no**.
+**Condition**: Attachments Name *starts with* `Source Breakdown`. Put a **Create file** for
+that folder under **If yes**, and one for the Scan Summaries under **If no**.
 
 If the emails don't arrive, check Junk: mark the Gmail address as safe, or ask IT to allow it.
 

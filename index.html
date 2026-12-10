@@ -92,6 +92,15 @@
       <button type="button" class="button primary big" id="finish-button">Finish batch</button>
     </section>
 
+    <!-- Running totals, worked out from the cartons on the list, so removing a carton
+         takes it off its ME/ED total too -->
+    <section class="panel" id="totals-panel" hidden>
+      <div class="list-heading">
+        <h2>Totals by ME/ED number</h2>
+      </div>
+      <div id="running-totals"></div>
+    </section>
+
     <section class="panel list-panel">
       <div class="list-heading">
         <h2>Cartons in this batch</h2>

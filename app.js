@@ -4,7 +4,7 @@
 // Everything is saved on the device (localStorage), so it works with no network.
 "use strict";
 
-const APP_VERSION = "1.3.0";
+const APP_VERSION = "1.5.0";
 const KEYS = {
   settings: "psl.settings",
   batch: "psl.batch",      // the batch being scanned
@@ -383,21 +383,34 @@ function renderBatch() {
     el("span", { class: "num" }, `${i + 1}.`),
     el("span", { class: "weight" }, `${fmtKg(scan.weight)} kg`),
     el("span", { class: "time" }, fmtTime(scan.at)),
-    el("span", { class: scan.me && scan.ed ? "ids" : "ids missing" }, idsText(scan)),
+    idsLine(scan),
     el("span", { class: "code" }, scan.barcode ? GS1.display(scan.barcode) : "Entered by hand")));
   }
   list.replaceChildren(...rows);
   $("empty-list").hidden = scans.length > 0;
+  renderRunningTotals();
   renderReadout();
+}
+
+/** Totals for each ME/ED combination so far. Worked out from the cartons on the list each
+ *  time, so removing or clearing cartons takes them off their totals too. */
+function renderRunningTotals() {
+  const scans = state.batch.scans;
+  $("totals-panel").hidden = scans.length === 0;
+  $("running-totals").replaceChildren(scans.length
+    ? totalsTable({ scans, total: batchTotal(scans) },
+      { me: state.settings.lastMe.trim(), ed: state.settings.lastEd.trim() })
+    : "");
 }
 
 const displayKey = (barcode) => GS1.display(barcode).trim();
 
-/** "ME 1234 · ED 5678", saying which is missing. */
-function idsText(scan) {
-  const me = scan.me ? `ME ${scan.me}` : "No ME number";
-  const ed = scan.ed ? `ED ${scan.ed}` : "no ED number";
-  return `${me} · ${ed}`;
+/** The ME and ED numbers for a row in the cartons list, with missing ones in amber. */
+function idsLine(scan) {
+  const part = (label, value) => el("span", {},
+    el("span", { class: "label" }, label),
+    value ? value : el("span", { class: "missing" }, "none"));
+  return el("span", { class: "ids" }, part("ME", scan.me), part("ED", scan.ed));
 }
 
 /** Cartons and weight for each ME/ED combination, in order (the same as the laptop PDF). */
@@ -415,10 +428,12 @@ function meEdTotals(scans) {
   return [...groups.values()].sort((a, b) => order(a.me, b.me) || order(a.ed, b.ed));
 }
 
-/** The ME/ED totals as a table, for the Finish and History dialogs. */
-function totalsTable(record) {
+/** The ME/ED totals as a table: on the scan screen, and in the Finish and History dialogs.
+ *  current: the numbers in the boxes now, whose row is marked (scan screen only). */
+function totalsTable(record, current = null) {
   const cell = (text, cls) => el("td", { class: cls }, text);
-  const rows = meEdTotals(record.scans).map((g) => el("tr", {},
+  const isCurrent = (g) => current && g.me === current.me && g.ed === current.ed;
+  const rows = meEdTotals(record.scans).map((g) => el("tr", { class: isCurrent(g) ? "current" : null },
     cell(g.me || "–"), cell(g.ed || "–"), cell(String(g.cartons), "n"), cell(`${fmtKg(g.weight)} kg`, "n")));
   return el("table", { class: "totals-table" },
     el("thead", {}, el("tr", {}, el("th", {}, "ME number"), el("th", {}, "ED number"),
@@ -640,12 +655,12 @@ function emailSubject(record) {
     ` (${status.text})`;
 }
 
+const barcodeText = (s) => (s.barcode ? GS1.display(s.barcode) : "Entered by hand");
+
+/** Plain-text copy of the email, for email programs that don't show the formatted one. */
 function emailBody(record) {
   const status = batchStatus(record.total, record.target, record.allowance);
   const lines = [
-    "Batch summary from Pallet Scanner Lite. The cartons are also in the attached CSV.",
-    "The totals for each ME/ED number come in a separate email.",
-    "",
     `Product:  ${record.product || "–"}`,
     `Dryer:    ${record.dryer || "–"}` + (record.multiplier != null ? ` (multiplier ${fmtNum(record.multiplier)})` : ""),
     `Target:   ${record.target ? `${fmtNum(record.target)} kg` : "–"} (allowance ${fmtNum(record.allowance)} kg)`,
@@ -656,19 +671,93 @@ function emailBody(record) {
     `Finished: ${fmtDateTime(record.finishedAt)}`,
   ];
   if (record.deviceName) lines.push(`Device:   ${record.deviceName}`);
+  lines.push("", "Source breakdown:");
+  for (const g of meEdTotals(record.scans)) {
+    lines.push(`  ME ${g.me || "–"}, ED ${g.ed || "–"}: ${plural(g.cartons, "carton")}, ${fmtKg(g.weight)} kg`);
+  }
   lines.push("", "Cartons scanned:");
   record.scans.forEach((s, i) => {
-    lines.push(`${String(i + 1).padStart(3)}. ${fmtKg(s.weight).padStart(8)} kg  ${fmtTime(s.at)}  ` +
-      (s.barcode ? GS1.display(s.barcode) : "entered by hand") + `  (${idsText(s)})`);
+    lines.push(`  ${i + 1}. ${fmtKg(s.weight)} kg at ${fmtTime(s.at)}, ME ${s.me || "–"}, ED ${s.ed || "–"}, ${barcodeText(s)}`);
   });
   if (record.removed?.length) {
     lines.push("", "Removed during the batch (not counted):");
     for (const s of record.removed) {
-      lines.push(`     ${fmtKg(s.weight).padStart(8)} kg  scanned ${fmtTime(s.at)}, removed ${fmtTime(s.removedAt)}  ` +
-        (s.barcode ? GS1.display(s.barcode) : "entered by hand"));
+      lines.push(`  ${fmtKg(s.weight)} kg, scanned ${fmtTime(s.at)}, removed ${fmtTime(s.removedAt)}, ${barcodeText(s)}`);
     }
   }
+  lines.push("", `Attached: ${csvFilename(record, "summary")} and ${csvFilename(record, "breakdown")}.`);
   return lines.join("\r\n");
+}
+
+const htmlEscape = (value) => String(value ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// Colours of the result banner, the same as the app's readout
+const EMAIL_STATUS_COLOURS = {
+  under: ["#E8A33D", "#1E1A14"], ok: ["#2E9E5B", "#FFFFFF"],
+  over: ["#D64541", "#FFFFFF"], invalid: ["#55595F", "#FFFFFF"],
+};
+
+/** The formatted email. Simple tables with inline styles, because Outlook ignores most
+ *  other HTML/CSS. Everything typed in (names, ME/ED numbers) is escaped. */
+function emailHtml(record) {
+  const status = batchStatus(record.total, record.target, record.allowance);
+  const [bannerBg, bannerFg] = EMAIL_STATUS_COLOURS[status.key];
+  const e = htmlEscape;
+  const pad = "padding:6px 10px;";
+  const line = "border-bottom:1px solid #D0D5DB;";
+  const th = (text, right) => `<th style="${pad}${line}background:#EEF1F4;color:#333333;font-weight:600;` +
+    `text-align:${right ? "right" : "left"};white-space:nowrap">${e(text)}</th>`;
+  const td = (text, { right = false, bold = false, mono = false } = {}) => `<td style="${pad}${line}` +
+    `text-align:${right ? "right" : "left"};${bold ? "font-weight:700;" : ""}` +
+    `${mono ? "font-family:Consolas,monospace;font-size:12px;" : ""}${right ? "white-space:nowrap;" : ""}">${text}</td>`;
+  const table = (head, rows) => `<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;` +
+    `width:100%;max-width:760px;font-size:14px;margin:0 0 8px">${head ? `<tr>${head}</tr>` : ""}${rows.join("")}</table>`;
+  const heading = (text) => `<h2 style="font-size:17px;margin:22px 0 8px">${e(text)}</h2>`;
+  const dash = (v) => (v ? e(v) : "–");
+
+  const details = [
+    ["Product", e(record.product || "–")],
+    ["Dryer", e(record.dryer || "–") + (record.multiplier != null ? ` (multiplier ${fmtNum(record.multiplier)})` : "")],
+    ["Target", record.target ? `${fmtNum(record.target)} kg (allowance ${fmtNum(record.allowance)} kg)` : "–"],
+    ["Cartons", String(record.scans.length)],
+    ["Started", e(fmtDateTime(record.startedAt))],
+    ["Finished", e(fmtDateTime(record.finishedAt))],
+  ];
+  if (record.deviceName) details.push(["Device", e(record.deviceName)]);
+
+  const groups = meEdTotals(record.scans);
+  const breakdown = table(th("ME number") + th("ED number") + th("Cartons", true) + th("Weight (kg)", true), [
+    ...groups.map((g) => `<tr>${td(dash(g.me))}${td(dash(g.ed))}${td(g.cartons, { right: true })}` +
+      `${td(fmtKg(g.weight), { right: true })}</tr>`),
+    `<tr>${td("Total", { bold: true })}${td("")}${td(record.scans.length, { right: true, bold: true })}` +
+      `${td(fmtKg(record.total), { right: true, bold: true })}</tr>`,
+  ]);
+
+  const cartons = table(th("#", true) + th("Weight (kg)", true) + th("Time") + th("ME number") +
+    th("ED number") + th("Barcode"), record.scans.map((s, i) =>
+    `<tr>${td(i + 1, { right: true })}${td(fmtKg(s.weight), { right: true })}${td(e(fmtTime(s.at)))}` +
+    `${td(dash(s.me))}${td(dash(s.ed))}${td(e(barcodeText(s)), { mono: Boolean(s.barcode) })}</tr>`));
+
+  const removed = record.removed?.length ? heading("Removed during the batch (not counted)") +
+    table(th("Weight (kg)", true) + th("Scanned") + th("Removed") + th("Barcode"), record.removed.map((s) =>
+      `<tr>${td(fmtKg(s.weight), { right: true })}${td(e(fmtTime(s.at)))}${td(e(fmtTime(s.removedAt)))}` +
+      `${td(e(barcodeText(s)), { mono: Boolean(s.barcode) })}</tr>`)) : "";
+
+  return `<div style="font-family:'Segoe UI',Arial,sans-serif;font-size:14px;color:#1C2024;max-width:760px">` +
+    `<div style="background:${bannerBg};color:${bannerFg};padding:14px 18px;border-radius:8px">` +
+    `<div style="font-size:14px">${e(record.product || "No product")} in ${e(record.dryer || "no dryer")}</div>` +
+    `<div style="font-size:28px;font-weight:700;line-height:1.3">${fmtKg(record.total)} kg` +
+    (record.target ? `<span style="font-size:16px;font-weight:400"> of ${fmtNum(record.target)} kg</span>` : "") + `</div>` +
+    `<div style="font-size:16px;font-weight:700;text-transform:uppercase">${e(status.text)}</div>` +
+    `<div style="font-size:14px">${e(status.detail)}</div></div>` +
+    heading("Batch details") +
+    table("", details.map(([k, v]) => `<tr>${td(`<span style="color:#5C6570">${k}</span>`)}${td(v)}</tr>`)) +
+    heading("Source breakdown") + breakdown +
+    heading(`Cartons scanned (${record.scans.length})`) + cartons + removed +
+    `<p style="color:#5C6570;font-size:12px;margin-top:20px">Attached: ${e(csvFilename(record, "summary"))} ` +
+    `(every carton) and ${e(csvFilename(record, "breakdown"))} (totals for each ME/ED number). ` +
+    `Sent by Pallet Scanner Lite.</p></div>`;
 }
 
 /** Local date and time as 2026-12-02 11:02:33, the same as the laptop's CSV. */
@@ -703,7 +792,7 @@ function csvInfo(record) {
 const CSV_INFO_HEADINGS = ["Station", "Product", "Dryer", "Target weight", "Status", "Batch started"];
 const csvText = (rows) => rows.map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
 
-/** Same columns as the laptop's CSV: one row per carton. */
+/** Scan Summary: one row per carton, the same columns as the laptop's CSV. */
 function buildCsv(record) {
   const info = csvInfo(record);
   const rows = [[...CSV_INFO_HEADINGS, "Item", "ME Number", "ED Number", "Cartons", "Weight (kg)", "Scanned at"]];
@@ -714,8 +803,8 @@ function buildCsv(record) {
   return csvText(rows);
 }
 
-/** One row per ME/ED combination. No overall total row, so files can be combined in Excel
- *  without counting anything twice (the overall total is in the email). */
+/** Source Breakdown: one row per ME/ED combination. No overall total row, so files can be
+ *  combined in Excel without counting anything twice (the overall total is in the email). */
 function buildTotalsCsv(record) {
   const info = csvInfo(record);
   const rows = [[...CSV_INFO_HEADINGS, "ME Number", "ED Number", "Cartons", "Total weight (kg)"]];
@@ -723,51 +812,30 @@ function buildTotalsCsv(record) {
   return csvText(rows);
 }
 
-function csvFilename(record, kind = "summary") {
-  const station = (record.deviceName || "Android").replace(/[^\w.-]+/g, "_").slice(0, 40);
-  const when = stamp(record.finishedAt).replace(" ", "_").replace(/:/g, "-");
-  return `${kind}_${station}_${when}.csv`;
+/** "Scan Summary Beef Bone 2026-12-11 09-48-42.csv" / "Source Breakdown …". The time is
+ *  included so two batches of the same product on the same day don't overwrite each other.
+ *  Only letters, numbers, spaces and . ( ) - are kept (the email script allows no others). */
+function csvFilename(record, kind) {
+  const title = kind === "breakdown" ? "Source Breakdown" : "Scan Summary";
+  const product = (record.product || "No product").replace(/[^\w .()-]+/g, "-")
+    .replace(/\s+/g, " ").trim().slice(0, 60) || "No product";
+  const when = stamp(record.finishedAt).replace(/:/g, "-");
+  return `${title} ${product} ${when}.csv`;
 }
 
-// Power Automate picks the emails out by "Batch:" in the subject, so this one has it too
-function totalsSubject(record) {
-  return `Batch: ME/ED totals, ${record.product || "No product"} in ${record.dryer || "no dryer"}, ` +
-    `${fmtKg(record.total)} kg`;
+/** What's sent to the email script for one batch: one email, both CSVs attached. */
+function emailPayload(record) {
+  return {
+    id: record.id,
+    subject: emailSubject(record),
+    body: emailBody(record),
+    html: emailHtml(record),
+    attachments: [
+      { filename: csvFilename(record, "summary"), csv: buildCsv(record) },
+      { filename: csvFilename(record, "breakdown"), csv: buildTotalsCsv(record) },
+    ],
+  };
 }
-
-function totalsBody(record) {
-  const groups = meEdTotals(record.scans);
-  const meWidth = Math.max(9, ...groups.map((g) => (g.me || "–").length));
-  const edWidth = Math.max(9, ...groups.map((g) => (g.ed || "–").length));
-  const line = (me, ed, cartons, weight) =>
-    `${me.padEnd(meWidth)}  ${ed.padEnd(edWidth)}  ${cartons.padStart(7)}  ${weight.padStart(12)}`;
-  const lines = [
-    "Totals for each ME/ED number from Pallet Scanner Lite. They're also in the attached CSV.",
-    "",
-    `Product:  ${record.product || "–"}`,
-    `Dryer:    ${record.dryer || "–"}`,
-    `Finished: ${fmtDateTime(record.finishedAt)}`,
-  ];
-  if (record.deviceName) lines.push(`Device:   ${record.deviceName}`);
-  lines.push("", line("ME number", "ED number", "Cartons", "Weight (kg)"));
-  for (const g of groups) lines.push(line(g.me || "–", g.ed || "–", String(g.cartons), fmtKg(g.weight)));
-  lines.push(line("Total", "", String(record.scans.length), fmtKg(record.total)));
-  return lines.join("\r\n");
-}
-
-// Each finished batch is two emails. They're sent (and remembered as sent) separately,
-// so if the network drops between them only the missing one is sent again. Two emails
-// rather than two attachments, so the Google script didn't need changing.
-const EMAIL_PARTS = {
-  summary: (record) => ({
-    id: record.id, subject: emailSubject(record), body: emailBody(record),
-    csv: buildCsv(record), filename: csvFilename(record, "summary"),
-  }),
-  totals: (record) => ({
-    id: `${record.id}-totals`, subject: totalsSubject(record), body: totalsBody(record),
-    csv: buildTotalsCsv(record), filename: csvFilename(record, "totals"),
-  }),
-};
 
 /** Send one email through the service. Resolves to {ok} or {ok: false, offline?, error}. */
 async function postToEmailService(payload) {
@@ -798,6 +866,10 @@ function sendProblem(result) {
   if (!emailReady()) return "Email isn't set up in this app yet (config.js).";
   if (result.offline) return "No network. It will be sent automatically when the device is back online.";
   if (result.error === "wrong-key") return "The email service refused it: the code in config.js doesn't match the script.";
+  // The script from before version 1.5 only knows one attachment
+  if (/Missing or too large CSV/.test(result.error || "")) {
+    return "The email script needs updating to send both reports (see the README). The batch is kept and will be sent once it is.";
+  }
   return `The email service had a problem (${result.error}). It will try again in a few minutes.`;
 }
 
@@ -811,23 +883,19 @@ function sendWaiting() {
     const waiting = state.history.filter((r) => r.sendStatus === "waiting").reverse();
     let problem = waiting.length && !emailReady() ? sendProblem({}) : null;
     for (const record of problem ? [] : waiting) {
-      record.sentParts ||= [];
-      for (const part of Object.keys(EMAIL_PARTS)) {
-        if (record.sentParts.includes(part)) continue;
-        const result = await postToEmailService({ ...EMAIL_PARTS[part](record), resend: Boolean(record.resend) });
-        if (!result.ok) {
-          problem = sendProblem(result);
-          record.sendError = problem;
-          break;
-        }
-        record.sentParts.push(part);
-        save(KEYS.history, state.history);
-      }
-      if (!problem) {
+      // sentParts: from version 1.3/1.4, which sent two emails. If only one of those went,
+      // the script remembers the batch id, so ask it to send this one anyway.
+      const resend = Boolean(record.resend || record.sentParts?.length);
+      const result = await postToEmailService({ ...emailPayload(record), resend });
+      if (result.ok) {
         record.sendStatus = "sent";
         record.sentAt = nowIso();
         delete record.resend;
         delete record.sendError;
+        delete record.sentParts;
+      } else {
+        problem = sendProblem(result);
+        record.sendError = problem;
       }
       save(KEYS.history, state.history);
       if (problem) break;
@@ -863,7 +931,7 @@ async function finishBatch() {
   if (status.key === "over") body.push(el("p", { class: "warning-text" }, `This batch is over the allowance: ${status.detail}`));
   if (status.key === "invalid") body.push(el("p", { class: "warning-text" }, "There's no target weight for this batch."));
   body.push(el("p", {}, emailReady()
-    ? "The summary and the ME/ED totals will be emailed automatically."
+    ? "The batch summary will be emailed automatically, with the Scan Summary and Source Breakdown attached."
     : "Email isn't set up in this app yet. The batch will be kept in History and emailed once it is."));
 
   const ok = await confirmAction("Finish this batch?", body, "Finish batch");
@@ -930,17 +998,14 @@ async function showRecord(record) {
     ],
   });
   if (answer !== "email") return;
-  if (!waiting) {
-    record.resend = true; // the script would otherwise skip a batch it has sent
-    record.sentParts = [];
-  }
+  if (!waiting) record.resend = true; // the script would otherwise skip a batch it has sent
   record.sendStatus = "waiting";
   save(KEYS.history, state.history);
   renderHistory();
   updateWaitingCount();
   const problem = await sendWaiting();
   await confirmAction(problem ? "Not emailed yet" : "Emailed",
-    problem || "The summary and the ME/ED totals were emailed.", "OK");
+    problem || "The batch summary was emailed.", "OK");
 }
 
 async function sendTestEmail() {
@@ -959,8 +1024,12 @@ async function sendTestEmail() {
     body: `This is a test email from Pallet Scanner Lite on ${device}, sent ${fmtDateTime(now)}.\r\n` +
       "If you can read this, finished batches will be emailed. (Power Automate ignores this one: " +
       "its subject doesn't start with \"Batch:\".)",
-    csv: "Test,Sent at\r\nIt works," + stamp(now) + "\r\n",
-    filename: "test.csv",
+    html: `<p>This is a test email from Pallet Scanner Lite on ${htmlEscape(device)}, sent ${htmlEscape(fmtDateTime(now))}.</p>` +
+      "<p>If you can read this, finished batches will be emailed, with two CSV files attached like this one.</p>",
+    attachments: [
+      { filename: "Test 1.csv", csv: "Test,Sent at\r\nIt works," + stamp(now) + "\r\n" },
+      { filename: "Test 2.csv", csv: "Test,Sent at\r\nIt works," + stamp(now) + "\r\n" },
+    ],
   });
   button.disabled = false;
   button.textContent = "Send a test email";
@@ -1404,7 +1473,11 @@ function setup() {
     let before = "";
     box.value = state.settings[key];
     box.addEventListener("focus", () => { before = box.value; });
-    box.addEventListener("input", () => { state.settings[key] = box.value; saveSettings(); });
+    box.addEventListener("input", () => {
+      state.settings[key] = box.value;
+      saveSettings();
+      renderRunningTotals();
+    });
     box.addEventListener("keydown", (e) => {
       if (e.key !== "Enter") return;
       e.preventDefault();
@@ -1415,6 +1488,7 @@ function setup() {
         box.value = before;
         state.settings[key] = before;
         saveSettings();
+        renderRunningTotals();
         focusScan();
         handleBarcode(typed);
         return;
