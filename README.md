@@ -155,6 +155,12 @@ stays ignored while it's in view, so it's never counted twice. If it won't read,
 **Zoom in** and hold the phone further back (phones can't focus closer than about 10 cm),
 or **Light on** in dim areas.
 
+**Zebra CS6080 scanners:** Settings → General shows Zebra's setup code. Scan it with the
+scanner to put it on the right settings so it can connect (tap the code to make it bigger).
+It's a copy of Zebra's code, square by square, including the hidden "reader programming"
+flag that marks it as a settings code: if it ever needs changing, replace it the same way
+rather than making a new code from its text.
+
 **Hardware scanners** must be set to keyboard output and press **Enter** after each scan
 (on Zebra devices: DataWedge → Keystroke output, with the Enter key added). The on-screen
 keyboard stays hidden when the scan box is tapped, so it doesn't cover the screen.

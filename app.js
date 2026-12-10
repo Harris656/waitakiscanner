@@ -4,7 +4,7 @@
 // Everything is saved on the device (localStorage), so it works with no network.
 "use strict";
 
-const APP_VERSION = "1.5.0";
+const APP_VERSION = "1.6.0";
 const KEYS = {
   settings: "psl.settings",
   batch: "psl.batch",      // the batch being scanned
@@ -610,7 +610,7 @@ async function clearBatch() {
 
 // ------------------------------------------------------------------ finishing and email
 // Finished batches are sent to the email service (a Google Apps Script, see config.js),
-// which emails the summary with a CSV attached. A batch is saved in History first with
+// which emails the summary with two CSVs attached. A batch is saved in History first with
 // sendStatus "waiting", and sent in the background: straight away, and again whenever
 // the device comes back online, until it goes through.
 const RETRY_EVERY_MS = 2 * 60 * 1000;
@@ -1056,7 +1056,7 @@ function renderSettings() {
 
   $("tolerance-input").value = s.overweightTolerance;
   $("email-status").textContent = emailReady()
-    ? "Finished batches are emailed automatically, with a CSV attached. Who they go to is set in the email service (see README)."
+    ? "Finished batches are emailed automatically, with two CSVs attached (Scan Summary and Source Breakdown). Who they go to is set in the email service (see README)."
     : "Not set up yet: the email service address needs filling in (config.js, see README). Batches are kept until it is.";
   $("device-input").value = s.deviceName || "";
   $("theme-select").value = s.theme;
@@ -1200,6 +1200,16 @@ async function editDryer(name) {
 
 function setupGeneralSettings() {
   const s = state.settings;
+  // Bigger squares are easier for the scanner to read off a screen
+  $("setup-code-button").addEventListener("click", () => openDialog({
+    title: "Zebra CS6080 setup code",
+    body: [
+      el("div", { class: "setup-code-big" }, document.querySelector("#setup-code-button svg").cloneNode(true)),
+      el("p", { class: "hint" }, "Scan this with the CS6080. If it won't read, turn the screen brightness up " +
+        "and hold the scanner a little further away."),
+    ],
+    buttons: [{ label: "Close", value: null, primary: true, class: "primary" }],
+  }));
   const tolerance = $("tolerance-input");
   tolerance.addEventListener("input", () => {
     const value = Number(tolerance.value);

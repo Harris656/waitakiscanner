@@ -166,6 +166,13 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
 .totals-table th, .totals-table td { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: left; overflow-wrap: anywhere; }
 .totals-table th { color: var(--muted); font-weight: 600; font-size: 0.85rem; }
 .totals-table .n { text-align: right; white-space: nowrap; }
+/* Scanner setup code: always black on white (also in dark mode), so it scans */
+.setup-code-button {
+  display: block; width: 200px; max-width: 100%; padding: 10px; margin-top: 6px;
+  background: #FFFFFF; border: 1px solid var(--line); border-radius: 8px; cursor: pointer;
+}
+.setup-code { display: block; width: 100%; height: auto; }
+.setup-code-big { width: min(80vw, 60vh, 480px); margin: 0 auto 12px; background: #FFFFFF; padding: 12px; border-radius: 8px; }
 .totals-table tfoot td { font-weight: 700; border-bottom: 0; }
 .scan-list .code { grid-column: 2 / -1; color: var(--muted); font-size: 0.85rem; font-family: ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
 .empty { color: var(--muted); text-align: center; margin: 16px 0; }
