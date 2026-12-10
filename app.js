@@ -4,7 +4,7 @@
 // Everything is saved on the device (localStorage), so it works with no network.
 "use strict";
 
-const APP_VERSION = "1.2.0";
+const APP_VERSION = "1.3.0";
 const KEYS = {
   settings: "psl.settings",
   batch: "psl.batch",      // the batch being scanned
@@ -77,7 +77,8 @@ function save(key, value) {
 }
 
 function loadSettings() {
-  const base = { ...clone(DEFAULT_SETTINGS), deviceName: "", theme: "dark", lastProduct: "", lastDryer: "" };
+  const base = { ...clone(DEFAULT_SETTINGS), deviceName: "", theme: "dark", lastProduct: "", lastDryer: "",
+    lastMe: "", lastEd: "" };
   return { ...base, ...(load(KEYS.settings, null) || {}) };
 }
 
@@ -382,6 +383,7 @@ function renderBatch() {
     el("span", { class: "num" }, `${i + 1}.`),
     el("span", { class: "weight" }, `${fmtKg(scan.weight)} kg`),
     el("span", { class: "time" }, fmtTime(scan.at)),
+    el("span", { class: scan.me && scan.ed ? "ids" : "ids missing" }, idsText(scan)),
     el("span", { class: "code" }, scan.barcode ? GS1.display(scan.barcode) : "Entered by hand")));
   }
   list.replaceChildren(...rows);
@@ -390,6 +392,41 @@ function renderBatch() {
 }
 
 const displayKey = (barcode) => GS1.display(barcode).trim();
+
+/** "ME 1234 · ED 5678", saying which is missing. */
+function idsText(scan) {
+  const me = scan.me ? `ME ${scan.me}` : "No ME number";
+  const ed = scan.ed ? `ED ${scan.ed}` : "no ED number";
+  return `${me} · ${ed}`;
+}
+
+/** Cartons and weight for each ME/ED combination, in order (the same as the laptop PDF). */
+function meEdTotals(scans) {
+  const groups = new Map();
+  for (const s of scans) {
+    const me = s.me || "", ed = s.ed || "";
+    const key = JSON.stringify([me, ed]);
+    const group = groups.get(key) || { me, ed, cartons: 0, weight: 0 };
+    group.cartons += 1;
+    group.weight = round2(group.weight + s.weight);
+    groups.set(key, group);
+  }
+  const order = (a, b) => a.localeCompare(b, "en-NZ", { numeric: true });
+  return [...groups.values()].sort((a, b) => order(a.me, b.me) || order(a.ed, b.ed));
+}
+
+/** The ME/ED totals as a table, for the Finish and History dialogs. */
+function totalsTable(record) {
+  const cell = (text, cls) => el("td", { class: cls }, text);
+  const rows = meEdTotals(record.scans).map((g) => el("tr", {},
+    cell(g.me || "–"), cell(g.ed || "–"), cell(String(g.cartons), "n"), cell(`${fmtKg(g.weight)} kg`, "n")));
+  return el("table", { class: "totals-table" },
+    el("thead", {}, el("tr", {}, el("th", {}, "ME number"), el("th", {}, "ED number"),
+      el("th", { class: "n" }, "Cartons"), el("th", { class: "n" }, "Weight"))),
+    el("tbody", {}, rows),
+    el("tfoot", {}, el("tr", {}, cell("Total"), cell(""), cell(String(record.scans.length), "n"),
+      cell(`${fmtKg(record.total)} kg`, "n"))));
+}
 
 /**
  * Deal with one scanned barcode. Returns {kind, text} so the camera screen can show it.
@@ -425,7 +462,11 @@ function fail(text) {
 }
 
 function addScan(weight, barcode) {
-  const scan = { id: makeId(), barcode, weight, at: nowIso() };
+  // The ME/ED numbers in the boxes when it's scanned, as on the laptops
+  const scan = {
+    id: makeId(), barcode, weight, at: nowIso(),
+    me: state.settings.lastMe.trim(), ed: state.settings.lastEd.trim(),
+  };
   state.batch.scans.push(scan);
   saveBatch();
   state.freshId = scan.id;
@@ -603,6 +644,7 @@ function emailBody(record) {
   const status = batchStatus(record.total, record.target, record.allowance);
   const lines = [
     "Batch summary from Pallet Scanner Lite. The cartons are also in the attached CSV.",
+    "The totals for each ME/ED number come in a separate email.",
     "",
     `Product:  ${record.product || "–"}`,
     `Dryer:    ${record.dryer || "–"}` + (record.multiplier != null ? ` (multiplier ${fmtNum(record.multiplier)})` : ""),
@@ -617,7 +659,7 @@ function emailBody(record) {
   lines.push("", "Cartons scanned:");
   record.scans.forEach((s, i) => {
     lines.push(`${String(i + 1).padStart(3)}. ${fmtKg(s.weight).padStart(8)} kg  ${fmtTime(s.at)}  ` +
-      (s.barcode ? GS1.display(s.barcode) : "entered by hand"));
+      (s.barcode ? GS1.display(s.barcode) : "entered by hand") + `  (${idsText(s)})`);
   });
   if (record.removed?.length) {
     lines.push("", "Removed during the batch (not counted):");
@@ -646,11 +688,10 @@ function csvCell(value) {
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
-/** Same columns as the laptop's CSV, without ME/ED numbers: one row per carton, with the
- *  batch details on every row so files can be sorted, filtered or combined. */
-function buildCsv(record) {
+/** The batch details that start every CSV row, so files can be sorted, filtered or combined. */
+function csvInfo(record) {
   const status = batchStatus(record.total, record.target, record.allowance);
-  const info = [
+  return [
     record.deviceName || "Android",
     record.product,
     record.dryer,
@@ -658,19 +699,75 @@ function buildCsv(record) {
     status.text,
     stamp(record.startedAt),
   ];
-  const rows = [["Station", "Product", "Dryer", "Target weight", "Status", "Batch started",
-    "Item", "Cartons", "Weight (kg)", "Scanned at"]];
+}
+const CSV_INFO_HEADINGS = ["Station", "Product", "Dryer", "Target weight", "Status", "Batch started"];
+const csvText = (rows) => rows.map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+
+/** Same columns as the laptop's CSV: one row per carton. */
+function buildCsv(record) {
+  const info = csvInfo(record);
+  const rows = [[...CSV_INFO_HEADINGS, "Item", "ME Number", "ED Number", "Cartons", "Weight (kg)", "Scanned at"]];
   for (const s of record.scans) {
-    rows.push([...info, s.barcode ? GS1.display(s.barcode) : "Manual entry", 1, s.weight.toFixed(2), stamp(s.at)]);
+    rows.push([...info, s.barcode ? GS1.display(s.barcode) : "Manual entry", s.me || "", s.ed || "",
+      1, s.weight.toFixed(2), stamp(s.at)]);
   }
-  return rows.map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+  return csvText(rows);
 }
 
-function csvFilename(record) {
+/** One row per ME/ED combination. No overall total row, so files can be combined in Excel
+ *  without counting anything twice (the overall total is in the email). */
+function buildTotalsCsv(record) {
+  const info = csvInfo(record);
+  const rows = [[...CSV_INFO_HEADINGS, "ME Number", "ED Number", "Cartons", "Total weight (kg)"]];
+  for (const g of meEdTotals(record.scans)) rows.push([...info, g.me, g.ed, g.cartons, g.weight.toFixed(2)]);
+  return csvText(rows);
+}
+
+function csvFilename(record, kind = "summary") {
   const station = (record.deviceName || "Android").replace(/[^\w.-]+/g, "_").slice(0, 40);
   const when = stamp(record.finishedAt).replace(" ", "_").replace(/:/g, "-");
-  return `summary_${station}_${when}.csv`;
+  return `${kind}_${station}_${when}.csv`;
 }
+
+// Power Automate picks the emails out by "Batch:" in the subject, so this one has it too
+function totalsSubject(record) {
+  return `Batch: ME/ED totals, ${record.product || "No product"} in ${record.dryer || "no dryer"}, ` +
+    `${fmtKg(record.total)} kg`;
+}
+
+function totalsBody(record) {
+  const groups = meEdTotals(record.scans);
+  const meWidth = Math.max(9, ...groups.map((g) => (g.me || "–").length));
+  const edWidth = Math.max(9, ...groups.map((g) => (g.ed || "–").length));
+  const line = (me, ed, cartons, weight) =>
+    `${me.padEnd(meWidth)}  ${ed.padEnd(edWidth)}  ${cartons.padStart(7)}  ${weight.padStart(12)}`;
+  const lines = [
+    "Totals for each ME/ED number from Pallet Scanner Lite. They're also in the attached CSV.",
+    "",
+    `Product:  ${record.product || "–"}`,
+    `Dryer:    ${record.dryer || "–"}`,
+    `Finished: ${fmtDateTime(record.finishedAt)}`,
+  ];
+  if (record.deviceName) lines.push(`Device:   ${record.deviceName}`);
+  lines.push("", line("ME number", "ED number", "Cartons", "Weight (kg)"));
+  for (const g of groups) lines.push(line(g.me || "–", g.ed || "–", String(g.cartons), fmtKg(g.weight)));
+  lines.push(line("Total", "", String(record.scans.length), fmtKg(record.total)));
+  return lines.join("\r\n");
+}
+
+// Each finished batch is two emails. They're sent (and remembered as sent) separately,
+// so if the network drops between them only the missing one is sent again. Two emails
+// rather than two attachments, so the Google script didn't need changing.
+const EMAIL_PARTS = {
+  summary: (record) => ({
+    id: record.id, subject: emailSubject(record), body: emailBody(record),
+    csv: buildCsv(record), filename: csvFilename(record, "summary"),
+  }),
+  totals: (record) => ({
+    id: `${record.id}-totals`, subject: totalsSubject(record), body: totalsBody(record),
+    csv: buildTotalsCsv(record), filename: csvFilename(record, "totals"),
+  }),
+};
 
 /** Send one email through the service. Resolves to {ok} or {ok: false, offline?, error}. */
 async function postToEmailService(payload) {
@@ -714,22 +811,23 @@ function sendWaiting() {
     const waiting = state.history.filter((r) => r.sendStatus === "waiting").reverse();
     let problem = waiting.length && !emailReady() ? sendProblem({}) : null;
     for (const record of problem ? [] : waiting) {
-      const result = await postToEmailService({
-        id: record.id,
-        resend: Boolean(record.resend),
-        subject: emailSubject(record),
-        body: emailBody(record),
-        csv: buildCsv(record),
-        filename: csvFilename(record),
-      });
-      if (result.ok) {
+      record.sentParts ||= [];
+      for (const part of Object.keys(EMAIL_PARTS)) {
+        if (record.sentParts.includes(part)) continue;
+        const result = await postToEmailService({ ...EMAIL_PARTS[part](record), resend: Boolean(record.resend) });
+        if (!result.ok) {
+          problem = sendProblem(result);
+          record.sendError = problem;
+          break;
+        }
+        record.sentParts.push(part);
+        save(KEYS.history, state.history);
+      }
+      if (!problem) {
         record.sendStatus = "sent";
         record.sentAt = nowIso();
         delete record.resend;
         delete record.sendError;
-      } else {
-        problem = sendProblem(result);
-        record.sendError = problem;
       }
       save(KEYS.history, state.history);
       if (problem) break;
@@ -754,12 +852,18 @@ async function finishBatch() {
   }
   const record = buildRecord();
   const status = batchStatus(record.total, record.target, record.allowance);
-  const body = [summaryList(record)];
+  const body = [summaryList(record), totalsTable(record)];
+  const missing = record.scans.filter((s) => !s.me || !s.ed).length;
+  if (missing) {
+    body.push(el("p", { class: "warning-text" }, missing === record.scans.length
+      ? "None of the cartons have both an ME and an ED number."
+      : `${plural(missing, "carton")} ${missing === 1 ? "is" : "are"} missing an ME or ED number.`));
+  }
   if (status.key === "under") body.push(el("p", { class: "warning-text" }, `This batch is under the target: ${status.detail}.`));
   if (status.key === "over") body.push(el("p", { class: "warning-text" }, `This batch is over the allowance: ${status.detail}`));
   if (status.key === "invalid") body.push(el("p", { class: "warning-text" }, "There's no target weight for this batch."));
   body.push(el("p", {}, emailReady()
-    ? "The summary will be emailed automatically."
+    ? "The summary and the ME/ED totals will be emailed automatically."
     : "Email isn't set up in this app yet. The batch will be kept in History and emailed once it is."));
 
   const ok = await confirmAction("Finish this batch?", body, "Finish batch");
@@ -813,7 +917,7 @@ function renderHistory() {
 
 async function showRecord(record) {
   const waiting = record.sendStatus === "waiting";
-  const body = [summaryList(record)];
+  const body = [summaryList(record), totalsTable(record)];
   const sent = sendStatusText(record);
   if (sent) body.push(el("p", { class: waiting ? "warn-text" : "hint" }, sent + "."));
   if (waiting && record.sendError) body.push(el("p", { class: "hint" }, record.sendError));
@@ -826,14 +930,17 @@ async function showRecord(record) {
     ],
   });
   if (answer !== "email") return;
-  if (!waiting) record.resend = true; // the script would otherwise skip a batch it has sent
+  if (!waiting) {
+    record.resend = true; // the script would otherwise skip a batch it has sent
+    record.sentParts = [];
+  }
   record.sendStatus = "waiting";
   save(KEYS.history, state.history);
   renderHistory();
   updateWaitingCount();
   const problem = await sendWaiting();
   await confirmAction(problem ? "Not emailed yet" : "Emailed",
-    problem || "The summary was emailed.", "OK");
+    problem || "The summary and the ME/ED totals were emailed.", "OK");
 }
 
 async function sendTestEmail() {
@@ -1290,6 +1397,33 @@ function setup() {
       handleBarcode(value);
     }
   });
+
+  // ME/ED boxes: kept between batches (as on the laptops). Enter moves on, like the laptops.
+  for (const [id, key, next] of [["me-input", "lastMe", "ed-input"], ["ed-input", "lastEd", null]]) {
+    const box = $(id);
+    let before = "";
+    box.value = state.settings[key];
+    box.addEventListener("focus", () => { before = box.value; });
+    box.addEventListener("input", () => { state.settings[key] = box.value; saveSettings(); });
+    box.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      // A carton scanned while the cursor was still in this box: put the number back as
+      // it was and add the carton instead
+      const typed = box.value.startsWith(before) ? box.value.slice(before.length) : box.value;
+      if (typed.length >= 16 && GS1.extractWeight(typed.trim()) !== null) {
+        box.value = before;
+        state.settings[key] = before;
+        saveSettings();
+        focusScan();
+        handleBarcode(typed);
+        return;
+      }
+      before = box.value;
+      if (next) $(next).focus();
+      else focusScan();
+    });
+  }
 
   $("dryer-select").addEventListener("change", (e) => {
     state.settings.lastDryer = e.target.value;

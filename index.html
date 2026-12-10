@@ -35,6 +35,19 @@
         <span>Target weight</span>
         <output id="target-output">–</output>
       </div>
+      <!-- Each carton records the numbers in these boxes when it's scanned (as on the laptops) -->
+      <div class="ids">
+        <label class="field">
+          <span>ME number</span>
+          <input id="me-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="characters"
+                 spellcheck="false" enterkeyhint="next">
+        </label>
+        <label class="field">
+          <span>ED number</span>
+          <input id="ed-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="characters"
+                 spellcheck="false" enterkeyhint="done">
+        </label>
+      </div>
     </section>
 
     <section class="readout" id="readout" data-status="invalid" aria-live="polite">

@@ -12,17 +12,27 @@ What it does:
 - Scan cartons with a scanner that acts as a keyboard (built-in scanner on a rugged device,
   or a Bluetooth scanner), or with the camera. Shows the total against the target:
   underweight / target reached / overweight.
+- ME and ED numbers are typed (or scanned) into boxes on the batch screen. Each carton
+  records the numbers in the boxes when it's scanned, the same as the laptops. The boxes
+  keep their numbers for the next batch. If a carton is scanned while the cursor is still
+  in an ME/ED box, it's added as a carton and the number is put back.
 - Duplicates are refused. Cartons can be removed by tapping them or by scanning them.
   Weights can be added by hand.
-- **Finish batch** emails the summary automatically, with a CSV attached (one row per
-  carton, the same columns as the laptops' CSV without ME/ED numbers). If there's no
-  network, the batch waits and is sent as soon as the device is back online.
+- **Finish batch** sends two emails automatically:
+  - the **summary**, with a CSV attached: one row per carton, the same columns as the
+    laptops' CSV (`summary_….csv`);
+  - the **ME/ED totals**: cartons and weight for each ME/ED combination, also with a CSV
+    (`totals_….csv`).
+
+  If there's no network, the batch waits and is sent as soon as the device is back online.
+  The two are sent separately, so if the network drops between them only the missing one
+  is sent again.
 - Settings: products and their weights, dryers (multiplier and products), overweight
   allowance, device name, dark/light colours, and a **Send a test email** button.
 - History of finished batches on that device, showing whether each was emailed, with
   **Send now** / **Email again**.
 
-Not included (on purpose): ME/ED numbers, inbound pallets and pallet labels, PDF reports.
+Not included (on purpose): inbound pallets and pallet labels, PDF reports.
 Scanning a pallet label shows a message asking for the cartons to be scanned instead.
 
 ## How the emails work
@@ -98,8 +108,13 @@ At **make.powerautomate.com**, signed in with your work account:
    inbox tidy.
 5. **Save**, then finish a test batch in the app and check the file appears.
 
-These are all standard connectors, so no premium licence is needed. File names are like
-`summary_Dryer_tablet_2026-12-02_11-02-33.csv`, so they don't clash.
+These are all standard connectors, so no premium licence is needed. Each batch makes two
+files, like `summary_Dryer_tablet_2026-12-02_11-02-33.csv` (every carton) and
+`totals_Dryer_tablet_2026-12-02_11-02-33.csv` (ME/ED totals), so they don't clash.
+
+To save the two kinds in different folders: inside the **Apply to each**, add a
+**Condition**: Attachments Name *starts with* `totals_`. Put a **Create file** for the totals
+folder under **If yes**, and one for the summaries folder under **If no**.
 
 If the emails don't arrive, check Junk: mark the Gmail address as safe, or ask IT to allow it.
 
